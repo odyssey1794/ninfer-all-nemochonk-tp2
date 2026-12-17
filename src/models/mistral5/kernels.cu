@@ -1,0 +1,595 @@
+#include "models/mistral5/device_math.cuh"
+
+#include "core/device_launch.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+
+namespace ninfer::models::mistral5::kernels {
+namespace {
+
+template <bool Max = false>
+__device__ float reduce(float x) {
+    __shared__ float partial[32];
+    int tid = threadIdx.x;
+    for (int i = 16; i; i >>= 1) {
+        float other = __shfl_xor_sync(0xffffffff, x, i);
+        x           = Max ? fmaxf(x, other) : x + other;
+    }
+    if (!(tid & 31)) { partial[tid / 32] = x; }
+    __syncthreads();
+    x = (tid & 31) < blockDim.x / 32 ? partial[tid & 31] : (Max ? -FLT_MAX : 0.f);
+    __syncthreads();
+    for (int i = 16; i; i >>= 1) {
+        float other = __shfl_xor_sync(0xffffffff, x, i);
+        x           = Max ? fmaxf(x, other) : x + other;
+    }
+    return x;
+}
+
+__global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
+    int t = blockIdx.x;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float x = get(embedding, ids[t] * hidden + i);
+        for (int s = 0; s < 3; ++s) { residual[(3 * t + s) * hidden + i] = x; }
+    }
+}
+
+// Four values a load; 256 threads take the 3072 of a token in three turns.
+constexpr int kTurns = hidden / 4 / 256;
+
+__device__ __forceinline__ float4 quad(const B* x, int i) {
+    const uint2 bits = reinterpret_cast<const uint2*>(x)[i];
+    const float2 a = pair_of(bits.x), b = pair_of(bits.y);
+    return {a.x, a.y, b.x, b.y};
+}
+
+__global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* x) {
+    const auto* r =
+        reinterpret_cast<const float4*>(streams + std::int64_t(blockIdx.x) * 3 * hidden);
+    auto* y          = reinterpret_cast<uint2*>(x + std::int64_t(blockIdx.x) * hidden);
+    const float w[3] = {sigmoid(get(logit, 0)), sigmoid(get(logit, 1)), sigmoid(get(logit, 2))};
+    float4 z[kTurns];
+    float sq = 0;
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        z[j]        = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const float4 v = r[i + s * (hidden / 4)];
+            z[j].x += w[s] * v.x, z[j].y += w[s] * v.y, z[j].z += w[s] * v.z, z[j].w += w[s] * v.w;
+        }
+        sq += z[j].x * z[j].x + z[j].y * z[j].y + z[j].z * z[j].z + z[j].w * z[j].w;
+    }
+    const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i    = j * 256 + threadIdx.x;
+        const float4 g = quad(static_cast<const B*>(norm), i);
+        y[i]           = {pack(z[j].x * inv * g.x, z[j].y * inv * g.y),
+                          pack(z[j].z * inv * g.z, z[j].w * inv * g.w)};
+    }
+}
+
+__global__ void write_kernel(float* r, Weight write, Weight retain, const B* update,
+                             const B* extra) {
+    const int s   = blockIdx.y;
+    const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+    const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
+    auto* to               = reinterpret_cast<float4*>(r + 3 * pos + s * hidden);
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        float4 x    = quad(update + pos, i);
+        if (extra) {
+            const float4 e = quad(extra + pos, i);
+            x.x += e.x, x.y += e.y, x.z += e.z, x.w += e.w;
+        }
+        const float4 v = to[i];
+        to[i] = {a * v.x + b * x.x, a * v.y + b * x.y, a * v.z + b * x.z, a * v.w + b * x.w};
+    }
+}
+
+__global__ void linear_kernel(Weight weights, const B* x, void* y, int rows, int cols, bool fp32) {
+    int r = blockIdx.x * 4 + threadIdx.x / 32;
+    if (r >= rows) { return; }
+    float z = 0;
+    for (int i = threadIdx.x & 31; i < cols; i += 32) {
+        z += get(weights, r * cols + i) * get(x, blockIdx.y * cols + i);
+    }
+    z = warp_sum(z);
+    if (!(threadIdx.x & 31)) {
+        int out = blockIdx.y * rows + r;
+        if (fp32) {
+            static_cast<float*>(y)[out] = z;
+        } else {
+            static_cast<B*>(y)[out] = __float2bfloat16_rn(z);
+        }
+    }
+}
+
+__global__ void activate_kernel(B* x, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { x[i] = __float2bfloat16_rn(relu2(get(x, i))); }
+}
+
+// Bias changes only the ranking. Break ties in favor of the smaller expert ID.
+__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights) {
+    int t = blockIdx.x, i = threadIdx.x;
+    float p    = sigmoid(logits[t * experts + i]);
+    float rank = p + bias[i];
+    __shared__ int best[16];
+    __shared__ float prob[selected];
+    for (int k = 0; k < selected; ++k) {
+        float top    = reduce<true>(rank);
+        unsigned tie = __ballot_sync(0xffffffff, rank == top);
+        if (!(i & 31)) { best[i / 32] = tie ? i + __ffs(tie) - 1 : experts; }
+        __syncthreads();
+        int id = i < 16 ? best[i] : experts;
+        for (int d = 8; d; d >>= 1) { id = min(id, __shfl_xor_sync(0xffffffff, id, d)); }
+        if (i == 0) { ids[t * selected + k] = id; }
+        __syncthreads();
+        if (i == ids[t * selected + k]) {
+            prob[k] = p;
+            rank    = -FLT_MAX;
+        }
+    }
+    __syncthreads();
+    if (i < selected) {
+        float sum = 0;
+        for (float v : prob) { sum += v; }
+        weights[t * selected + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
+    }
+}
+
+__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y) {
+    int t = blockIdx.x;
+    float vals[3], sq = 0.f;
+    for (int j = 0; j < 3; ++j) {
+        int i   = j * 256 + threadIdx.x;
+        float z = 0;
+        for (int k = 0; k < selected; ++k) {
+            int pair = t * selected + k;
+            z += weights[pair] * get(products, pair * latent + i);
+        }
+        vals[j] = z;
+        sq += z * z;
+    }
+    float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
+    for (int j = 0; j < 3; ++j) {
+        int i             = j * 256 + threadIdx.x;
+        y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
+    }
+}
+
+// Keep the last three raw projections, independent of prompt chunk boundaries.
+template <int Dim>
+__global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= Dim) { return; }
+    float u = get(past, c), v = get(past, c + Dim), w = get(past, c + 2 * Dim);
+    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
+    float d = get(weights, 4 * c + 2), e = get(weights, 4 * c + 3);
+    for (int t = 0; t < n; ++t) {
+        float z        = get(x, t * Dim + c);
+        float s        = a * u + b * v + d * w + e * z;
+        x[t * Dim + c] = __float2bfloat16_rn(s * sigmoid(s));
+        u              = v;
+        v              = w;
+        w              = z;
+    }
+    past[c]           = __float2bfloat16_rn(u);
+    past[c + Dim]     = __float2bfloat16_rn(v);
+    past[c + 2 * Dim] = __float2bfloat16_rn(w);
+}
+
+// Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
+__global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t stride, int dim) {
+    const int row = int(blockIdx.z) - 2 + int(blockIdx.y), i = blockIdx.x * 1024 + 4 * threadIdx.x;
+    if (i >= dim) { return; }
+    const B* from = row < 0 ? past + (row + 3) * dim : x + row * dim;
+    *reinterpret_cast<uint2*>(trail + blockIdx.z * stride + blockIdx.y * dim + i) =
+        *reinterpret_cast<const uint2*>(from + i);
+}
+
+// Each warp owns one complete row of the transition matrix. Decay once per
+// token, then apply the three rank-one corrections in checkpoint order.
+__global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n, Trail trail) {
+    int h = blockIdx.y, j = 8 * blockIdx.x + threadIdx.x / 32, lane = threadIdx.x & 31;
+    const int at = (h * value + j) * key + lane;
+    state += at;
+    float s[4];
+    for (int i = 0; i < 4; ++i) { s[i] = state[i * 32]; }
+    float neg = -expf(get(a_log, h)), bias = get(dt, h);
+    for (int t = 0; t < n; ++t) {
+        int th      = t * heads + h;
+        float a     = get(d.decay, th) + bias;
+        float decay = expf(neg * (a > 20.f ? a : log1pf(expf(a))));
+        for (auto& x : s) { x *= decay; }
+#pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            int sub = th * 3 + u;
+            float k[4], sq = 0.f, dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                k[i] = get(d.k, sub * key + i * 32 + lane);
+                sq += k[i] * k[i];
+                dot += s[i] * k[i];
+            }
+            float inv   = rsqrtf(warp_sum(sq) + 1e-6f);
+            float err   = get(d.v, sub * value + j) - warp_sum(dot) * inv;
+            float scale = sigmoid(get(d.beta, sub)) * err * inv;
+            for (int i = 0; i < 4; ++i) { s[i] += scale * k[i]; }
+        }
+        float sq = 0.f, dot = 0.f;
+        for (int i = 0; i < 4; ++i) {
+            float q = get(d.q, th * key + i * 32 + lane);
+            sq += q * q;
+            dot += q * s[i];
+        }
+        float z = warp_sum(dot) * rsqrtf(key * (warp_sum(sq) + 1e-6f));
+        if (!lane) { d.out[th * value + j] = __float2bfloat16_rn(z); }
+        if (trail.p && t + 1 < n) {
+            auto* kept = reinterpret_cast<float*>(trail.p + t * trail.stride) + at;
+            for (int i = 0; i < 4; ++i) { kept[i * 32] = s[i]; }
+        }
+    }
+    for (int i = 0; i < 4; ++i) { state[i * 32] = s[i]; }
+}
+
+__global__ void gate_kernel(B* out, const B* gate, Weight norm) {
+    int i     = blockIdx.x * value + threadIdx.x;
+    float g   = get(gate, i);
+    float x   = get(out, i) * (g * sigmoid(g));
+    float inv = rsqrtf(reduce(x * x) / value + 1e-5f);
+    out[i]    = __float2bfloat16_rn(x * inv * get(norm, i % (heads * value)));
+}
+
+__global__ void norm_kernel(const B* x, Weight w, Weight bias, B* y, int dim) {
+    int off   = blockIdx.x * dim;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { sum += get(x, off + i); }
+    float mean = reduce(sum) / dim, sq = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float z = get(x, off + i) - mean;
+        sq += z * z;
+    }
+    float inv = rsqrtf(reduce(sq) / dim + 1e-6f);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        y[off + i] = __float2bfloat16_rn((get(x, off + i) - mean) * inv * get(w, i) + get(bias, i));
+    }
+}
+
+// One shared power of two per 128 elements. Round to E4M3, then keep
+// the exactly representable result in the BF16 cache on every GPU tier.
+__device__ float round_fp8(float x) {
+    unsigned bits = __float_as_uint(reduce<true>(fabsf(x)) / 448.f);
+    float s       = __uint_as_float((bits + 0x7fffffU) & 0x7f800000U);
+    if (!s) { return 0.f; }
+    float z    = fminf(448.f, fabsf(x) / s);
+    float step = fmaxf(0x1p-9f, __uint_as_float(__float_as_uint(z) & 0x7f800000U) * .125f);
+    return copysignf(nearbyintf(z / step) * step * s, x);
+}
+
+__global__ void store_kernel(Attention a, B* cache, const int* position, int shift) {
+    int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
+    if (*position + t + shift < 0) { return; }
+    if (part >= 5) {
+        int q      = t * 512 + (part - 5) * 128 + i;
+        a.idx_q[q] = __float2bfloat16_rn(round_fp8(get(a.idx_q, q)));
+        return;
+    }
+    float x = part < 4 ? get(part < 2 ? a.k : a.v, t * 256 + (part % 2) * 128 + i)
+                       : (a.idx_k ? get(a.idx_k, t * 128 + i) : 0.f);
+    cache[(*position + t + shift) * cache_width + part * 128 + i] =
+        __float2bfloat16_rn(part == 4 || a.fp8_kv ? round_fp8(x) : x);
+}
+
+__global__ void attention_kernel(Attention a, const B* cache, const int* position) {
+    __shared__ float score[index_top];
+    int row = blockIdx.x, t = row / 16, tid = threadIdx.x;
+    int end = *position + t + 1, count = min(end, index_top);
+    const int* top = a.top + t * index_top;
+    int lane       = tid & 31;
+    float q[8];
+    for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
+    float high = -FLT_MAX;
+    for (int p = tid / 32; p < count; p += 8) {
+        const B* k = cache + (end > index_top ? top[p] : p) * cache_width;
+        float dot  = 0;
+        for (int j = 0; j < 8; ++j) { dot += q[j] * get(k, j * 32 + lane); }
+        float z = warp_sum(dot) * (1.f / 16.f);
+        if (!lane) { score[p] = z; }
+        high = fmaxf(high, z);
+    }
+    high      = reduce<true>(high);
+    float sum = 0;
+    for (int p = tid; p < count; p += 256) {
+        float w  = expf(score[p] - high);
+        score[p] = w;
+        sum += w;
+    }
+    sum       = reduce(sum);
+    float out = 0;
+    for (int p = 0; p < count; ++p) {
+        int pos = end > index_top ? top[p] : p;
+        out += score[p] * get(cache, pos * cache_width + 256 + tid);
+    }
+    a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum);
+}
+
+__global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
+                            Weight norm_e, Weight norm_h, B* paired) {
+    int t         = blockIdx.x;
+    const B* emb  = static_cast<const B*>(embedding) + (ids ? ids[t] : t) * hidden;
+    const B* prev = t ? current + (t - 1) * hidden : prior;
+    const B* x    = blockIdx.y ? prev : emb;
+    Weight norm   = blockIdx.y ? norm_h : norm_e;
+    float sq      = 0;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float z = get(x, i);
+        sq += z * z;
+    }
+    float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
+    B* y      = paired + (2 * t + blockIdx.y) * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        y[i] = __float2bfloat16_rn(get(x, i) * inv * get(norm, i));
+    }
+}
+
+__global__ void residual_kernel(const B* residual, const B* a, const B* b, Weight norm, B* sum,
+                                B* out) {
+    const int base = blockIdx.x * hidden;
+    float z[hidden / 256], sq = 0;
+    for (int j = 0; j < hidden / 256; ++j) {
+        int i        = base + j * 256 + threadIdx.x;
+        float update = (a ? get(a, i) : 0.f) + (b ? get(b, i) : 0.f);
+        z[j]         = get(residual, i) + update;
+        sq += z[j] * z[j];
+        if (sum) { sum[i] = __float2bfloat16_rn(z[j]); }
+    }
+    float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
+    for (int j = 0; j < hidden / 256; ++j) {
+        int i         = j * 256 + threadIdx.x;
+        out[base + i] = __float2bfloat16_rn(z[j] * inv * get(norm, i));
+    }
+}
+
+} // namespace
+
+void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
+                 Weight norm_h, B* paired, int n, cudaStream_t stream) {
+    pair_kernel<<<dim3(n, 2), 256, 0, stream>>>(ids, embedding, prior, current, norm_e, norm_h,
+                                                paired);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void draft_cache(Attention a, B* cache, const int* position, int n, cudaStream_t stream) {
+    store_kernel<<<dim3(n, 5), 128, 0, stream>>>(a, cache, position, -1);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
+                   cudaStream_t stream) {
+    residual_kernel<<<n, 256, 0, stream>>>(residual, a, b, norm, sum, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream) {
+    embed_kernel<<<n, 256, 0, stream>>>(tokens, embedding, streams);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream) {
+    read_kernel<<<n, 256, 0, stream>>>(streams, logit, norm, x);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void write(float* streams, const Connection& c, const B* update, const B* extra, int n,
+           cudaStream_t stream) {
+    write_kernel<<<dim3(n, 3), 256, 0, stream>>>(streams, c.write, c.retention, update, extra);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void linear_simt(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
+                 cudaStream_t stream) {
+    linear_kernel<<<dim3((rows + 3) / 4, n), 128, 0, stream>>>(weights, x, y, rows, cols, fp32);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void activate(B* x, int count, cudaStream_t stream) {
+    activate_kernel<<<(count + 255) / 256, 256, 0, stream>>>(x, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream) {
+    route_kernel<<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids, weights);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
+         const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
+         cudaStream_t stream) {
+    if (n * selected >= grouped_pairs) {
+        grouped_experts(l, table, ids, input, intermediate, products, workspace, n, stream);
+    } else {
+        narrow_experts(l, table, ids, input, intermediate, products, n, stream);
+    }
+    combine(l, products, weights, result, n, stream);
+}
+
+void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
+             cudaStream_t stream) {
+    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
+           cudaStream_t stream) {
+    if (n >= span_tokens) {
+        delta_spans(l, d, conv, state, workspace, n, stream);
+    } else {
+        if (trail.p && n > 1) {
+            int offset      = 0;
+            const auto keep = [&](const B* x, int dim) {
+                history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
+                    x, conv + offset,
+                    reinterpret_cast<B*>(trail.p + state_values * sizeof(float)) + offset,
+                    std::int64_t(trail.stride / sizeof(B)), dim);
+                offset += 3 * dim;
+            };
+            keep(d.q, 3072);
+            keep(d.k, 9216);
+            keep(d.v, 4608);
+        }
+        conv_kernel<3072><<<12, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
+        conv_kernel<9216><<<36, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * 3072, n);
+        conv_kernel<4608><<<18, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (3072 + 9216), n);
+        delta_kernel<<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
+    }
+    gate_kernel<<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaStream_t stream) {
+    norm_kernel<<<n, 256, 0, stream>>>(x, weight, bias, out, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
+            cudaStream_t stream) {
+    store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
+    if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
+    if (!attend_tiles(a, cache, position, parts, n, stream)) {
+        attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+constexpr int vision_dim = 2048;
+
+__global__ void vision_norm_kernel(B* x, const B* update, Weight norm, B* out) {
+    int t = blockIdx.x;
+    float z[8], sq = 0;
+    for (int j = 0; j < 8; ++j) {
+        int i = t * vision_dim + j * 256 + threadIdx.x;
+        if (update) { x[i] = __float2bfloat16_rn(get(x, i) + get(update, i)); }
+        z[j] = get(x, i);
+        sq += z[j] * z[j];
+    }
+    float inv = rsqrtf(reduce(sq) / vision_dim + 1e-5f);
+    for (int j = 0; j < 8; ++j) {
+        int c                   = j * 256 + threadIdx.x;
+        out[t * vision_dim + c] = __float2bfloat16_rn(z[j] * inv * get(norm, c));
+    }
+}
+
+// Pixtral concatenates the even y frequencies and the odd x frequencies.
+__global__ void vision_rope_kernel(B* q, B* k, int grid_width) {
+    int t = blockIdx.x, j = threadIdx.x % 64;
+    int position  = j < 32 ? t / grid_width : t % grid_width;
+    int frequency = (j % 32) * 2 + (j / 32);
+    float s, c;
+    sincosf(position * powf(10000.f, -float(frequency) / 64.f), &s, &c);
+    for (int i = threadIdx.x; i < vision_dim / 2; i += blockDim.x) {
+        int a    = t * vision_dim + 2 * i;
+        float q0 = get(q, a), q1 = get(q, a + 1), k0 = get(k, a), k1 = get(k, a + 1);
+        q[a]     = __float2bfloat16_rn(q0 * c - q1 * s);
+        q[a + 1] = __float2bfloat16_rn(q1 * c + q0 * s);
+        k[a]     = __float2bfloat16_rn(k0 * c - k1 * s);
+        k[a + 1] = __float2bfloat16_rn(k1 * c + k0 * s);
+    }
+}
+
+__global__ void vision_act_kernel(B* gate, const B* up, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    float x = get(gate, i);
+    float y = up ? x * sigmoid(x) * get(up, i)
+                 : .5f * x * (1.f + tanhf(.7978845608028654f * (x + .044715f * x * x * x)));
+    gate[i] = __float2bfloat16_rn(y);
+}
+
+__global__ void merge_kernel(const B* x, B* out, int grid_width) {
+    int cell = blockIdx.x;
+    int base = (cell / (grid_width / 2)) * 2 * grid_width + (cell % (grid_width / 2)) * 2;
+    for (int i = threadIdx.x; i < vision_dim; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            out[(cell * vision_dim + i) * 4 + j] =
+                x[(base + j / 2 * grid_width + j % 2) * vision_dim + i];
+        }
+    }
+}
+
+// Older devices use an online softmax, one warp per output head.
+__global__ void vision_simt(const B* q, const B* k, const B* v, B* out, int n) {
+    int lane = threadIdx.x % 32, head = (blockIdx.x * 4 + threadIdx.x / 32);
+    int base  = head * 128;
+    float sum = 0, high = -FLT_MAX, z[4] = {};
+    for (int t = 0; t < n; ++t) {
+        int at    = t * vision_dim + (head % 16) * 128;
+        float dot = 0;
+        for (int j = 0; j < 4; ++j) {
+            dot += get(q, base + 32 * j + lane) * get(k, at + 32 * j + lane);
+        }
+        dot        = warp_sum(dot) * rsqrtf(128.f);
+        float next = fmaxf(dot, high), weight = expf(dot - next), decay = expf(high - next);
+        sum = sum * decay + weight;
+        for (int j = 0; j < 4; ++j) { z[j] = z[j] * decay + weight * get(v, at + 32 * j + lane); }
+        high = next;
+    }
+    for (int j = 0; j < 4; ++j) { out[base + 32 * j + lane] = __float2bfloat16_rn(z[j] / sum); }
+}
+
+__global__ void overlay_kernel(float* r, const B* x) {
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        float value = get(x, blockIdx.x * hidden + i);
+        for (int s = 0; s < 3; ++s) { r[(3 * blockIdx.x + s) * hidden + i] = value; }
+    }
+}
+
+__global__ void save_kernel(const float* r, B* out) {
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        out[blockIdx.x * hidden + i] = __float2bfloat16_rn(r[3 * blockIdx.x * hidden + i]);
+    }
+}
+} // namespace
+
+void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream) {
+    vision_norm_kernel<<<n, 256, 0, stream>>>(x, update, norm, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream) {
+    vision_rope_kernel<<<n, 256, 0, stream>>>(q, k, grid_width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vision_activation(B* gate, const B* up, int count, cudaStream_t stream) {
+    vision_act_kernel<<<(count + 255) / 256, 256, 0, stream>>>(gate, up, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream) {
+    merge_kernel<<<n / 4, 256, 0, stream>>>(x, out, grid_width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream) {
+    vision_simt<<<n * 4, 128, 0, stream>>>(q, k, v, out, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void overlay(float* streams, const B* vectors, int n, cudaStream_t stream) {
+    overlay_kernel<<<n, 256, 0, stream>>>(streams, vectors);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
+    save_kernel<<<n, 256, 0, stream>>>(streams, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace ninfer::models::mistral5::kernels
