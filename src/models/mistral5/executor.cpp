@@ -79,6 +79,7 @@ struct Executor::Impl {
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
     DeviceBuffer draft_head, draft_act; // Q5_0 draft copy of the logits head (no proposal head)
+    DeviceBuffer draft_head_hi, draft_act_hi, draft_logits_hi; // its rank 1 rows [head_split, vocab)
     DeviceBuffer attention_split; // merge parts of a split SIMT attention call of a few tokens
     cudaEvent_t head_begin = nullptr, head_done = nullptr; // TP head split: x ready / peer rows done
     bool head_split_ready = false;
@@ -277,6 +278,18 @@ struct Executor::Impl {
             draft_act  = DeviceBuffer(4096);
             kernels::quantize_q5_0(static_cast<const B*>(m.head.data), draft_head.p, vocab, hidden,
                                    stream);
+            // Tensor parallel: rank 1 drafts the rows [head_split, vocab) from its own Q5_0 copy
+            // of head_peer (still BF16 here: the FP16 conversion runs below).
+            if (m.head_peer.data && m.head_split > 0 && device.size() > 1) {
+                RankBinding bind(device, 1);
+                const int hi_rows = vocab - m.head_split;
+                draft_head_hi = DeviceBuffer(std::size_t(hi_rows) * std::size_t(blocks_per_row) * 22);
+                draft_act_hi  = DeviceBuffer(4096);
+                draft_logits_hi = DeviceBuffer(std::size_t(hi_rows) * sizeof(B));
+                kernels::quantize_q5_0(static_cast<const B*>(m.head_peer.data), draft_head_hi.p,
+                                       hi_rows, hidden, nullptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
         }
 
         // Volta/Turing: convert the dense BF16 matrices to FP16 once, in place (same bytes per
@@ -1025,6 +1038,38 @@ struct Executor::Impl {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
+        } else if (draft_head.p && draft_head_hi.p) {
+            // The Q5_0 copy split over the two cards: rank 0 drafts rows [0, head_split), rank 1
+            // the rest from its own copy; one peer copy brings rank 1's rows into the logits.
+            const int split = model.head_split, hi_rows = vocab - split;
+            // Rank 1's state copy and its start event go out first: rank 1 reads its half beside
+            // rank 0's, not after it.
+            CUDA_CHECK(cudaMemcpyPeerAsync(head_x.p, 1, state, 0, hidden * sizeof(B), stream));
+            CUDA_CHECK(cudaEventRecord(head_begin, stream));
+            ops::gguf::quantize_vector_activation(state, hidden, 1, nullptr, draft_act.p, stream);
+            ops::gguf::VectorOutput out{};
+            out.bf16          = static_cast<__nv_bfloat16*>(logits.p);
+            out.column_stride = vocab;
+            out.epilogue      = ops::gguf::Epilogue::Store;
+            ops::gguf::vector_product(ops::gguf::GgmlType::Q5_0, draft_head.p, hidden / 32 * 22, split,
+                                      hidden, draft_act.p, 1, out, stream);
+            {
+                RankBinding bind(context, 1);
+                const cudaStream_t s1 = expert_lanes[1].stream;
+                CUDA_CHECK(cudaStreamWaitEvent(s1, head_begin, 0));
+                ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(head_x.p),
+                                                      hidden, 1, nullptr, draft_act_hi.p, s1);
+                ops::gguf::VectorOutput hi{};
+                hi.bf16          = static_cast<__nv_bfloat16*>(draft_logits_hi.p);
+                hi.column_stride = hi_rows;
+                hi.epilogue      = ops::gguf::Epilogue::Store;
+                ops::gguf::vector_product(ops::gguf::GgmlType::Q5_0, draft_head_hi.p, hidden / 32 * 22,
+                                          hi_rows, hidden, draft_act_hi.p, 1, hi, s1);
+                CUDA_CHECK(cudaEventRecord(head_done, s1));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, head_done, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(static_cast<B*>(logits.p) + split, 0, draft_logits_hi.p, 1,
+                                           std::size_t(hi_rows) * sizeof(B), stream));
         } else if (draft_head.p) {
             // The Q5_0 copy of the head: the draft logits from about a third of the bytes.
             ops::gguf::quantize_vector_activation(state, hidden, 1, nullptr, draft_act.p, stream);
