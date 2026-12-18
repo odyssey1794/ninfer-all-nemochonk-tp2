@@ -278,6 +278,37 @@ struct Executor::Impl {
             kernels::quantize_q5_0(static_cast<const B*>(m.head.data), draft_head.p, vocab, hidden,
                                    stream);
         }
+
+        // Volta/Turing: convert the dense BF16 matrices to FP16 once, in place (same bytes per
+        // value; exact within FP16's normal range, the saturation the per-call weight conversion
+        // applied). The wide products then skip converting weight rows on every chunk, and the
+        // small-batch projections read the FP16 words. idx_w has four rows: its stride misses the
+        // wide route's alignment and it stays BF16.
+        if (!tensor_cores && ops::detail::sm70::takes_bf16_product()) {
+            const auto convert = [&](const Matrix& m) {
+                if (!m.data || m.coded || m.f16) { return; }
+                kernels::dense_to_f16(m.data, m.values, stream);
+                m.f16 = true;
+            };
+            const auto convert_layer = [&](const Layer& l) {
+                convert(l.q), convert(l.k), convert(l.v), convert(l.out), convert(l.decay),
+                    convert(l.beta), convert(l.gate), convert(l.idx_q), convert(l.idx_k),
+                    convert(l.up), convert(l.down), convert(l.router), convert(l.compress),
+                    convert(l.expand);
+            };
+            for (const Layer& l : model.layers) { convert_layer(l); }
+            if (model.mtp) {
+                convert_layer(model.mtp->layer);
+                convert(model.mtp->linear);
+            }
+            convert(model.head);
+            if (model.head_peer.data) {
+                RankBinding bind(device, 1);
+                kernels::dense_to_f16(model.head_peer.data, model.head_peer.values, nullptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                model.head_peer.f16 = true;
+            }
+        }
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
         if (!m.banks.empty()) {
@@ -513,6 +544,7 @@ struct Executor::Impl {
     // (the sm70 scratch), so the next projection of the same input can pass reuse_x.
     bool linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false, bool reuse_x = false) {
+        const bool w16 = w.f16 && !w.coded;
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
@@ -528,7 +560,7 @@ struct Executor::Impl {
             used |= wide_linear(
                 weights, x,
                 static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)), rows,
-                count, cols, n, fp32, prepared);
+                count, cols, n, fp32, prepared, w16);
             prepared = used;
         }
         return used;
@@ -536,7 +568,7 @@ struct Executor::Impl {
 
     // Token t's `rows` products start at value t * stride of `out`.
     bool wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
-                     bool fp32, bool reuse_x = false) {
+                     bool fp32, bool reuse_x = false, bool f16_weights = false) {
         if (!tensor_cores) {
             if (ops::detail::sm70::takes_bf16_product() && sm70_product.p != nullptr &&
                 cols > 0 && cols % 8 == 0 && hidden % 8 == 0 && stride % 8 == 0 && rows > 0) {
@@ -546,13 +578,15 @@ struct Executor::Impl {
                     w, x, out, stride, rows, cols, n, fp32, sm70_product.p, sm70_product.bytes,
                     static_cast<float*>(products32.p) + kernels::product_weights +
                         kernels::product_input,
-                    kernels::product_output, stream, reuse_x);
+                    kernels::product_output, stream, reuse_x, f16_weights);
                 return true;
             }
+            if (f16_weights) { throw std::logic_error("Mistral 5 Nano: FP16 weight fallback"); }
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
             return false;
         }
+        if (f16_weights) { throw std::logic_error("Mistral 5 Nano: FP16 weight outside Volta"); }
         const float alpha = 1.f, beta = 0.f;
         check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
                                 CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,

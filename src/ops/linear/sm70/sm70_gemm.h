@@ -108,5 +108,10 @@ void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, con
 void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
                   std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
                   cudaStream_t stream);
+// The same product over FP16 weights (a dense matrix converted in place at start-up): the weight
+// rows need no conversion, so only the activation plane goes through `scratch`.
+void f16_product(const __half* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                 std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                 cudaStream_t stream, bool convert_x);
 
 } // namespace ninfer::ops::detail::sm70

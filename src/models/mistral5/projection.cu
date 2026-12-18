@@ -68,9 +68,19 @@ struct Columns<true, WR> {
     }
 };
 
+// Weight pairs of one word: BF16 bits, or FP16 bits on the converted (Volta/Turing) matrices.
+template <bool Half>
+__device__ __forceinline__ float2 wpair(unsigned word) {
+    if constexpr (Half) {
+        return __half22float2(*reinterpret_cast<const half2*>(&word));
+    } else {
+        return pair_of(word);
+    }
+}
+
 // Warp w of a block holds WR rows, each as 32 partial FP32 sums; lane l multiplies columns
 // 8 l .. 8 l + 7 of every 256, the next 256 already on their way.
-template <int N, int WR, bool Coded>
+template <int N, int WR, bool Coded, bool Half = false>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
@@ -102,8 +112,8 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
 #pragma unroll
         for (int r = 0; r < WR; ++r) {
             const uint4 words = z.w.words(r, lane);
-            const float2 a = pair_of(words.x), b = pair_of(words.y), d = pair_of(words.z),
-                         e = pair_of(words.w);
+            const float2 a = wpair<Half>(words.x), b = wpair<Half>(words.y),
+                         d = wpair<Half>(words.z), e = wpair<Half>(words.w);
 #pragma unroll
             for (int t = 0; t < N; ++t) {
                 const float2 p = pair_of(z.x[t].x), q = pair_of(z.x[t].y), s = pair_of(z.x[t].z),
@@ -157,6 +167,8 @@ __global__ void __launch_bounds__(256)
     const int first        = tile * rows + (threadIdx.x >> 5) * WR;
     if (part.weights.coded) {
         project_rows<N, WR, true>(part, first, x, cols, n);
+    } else if (part.weights.f16) {
+        project_rows<N, WR, false, true>(part, first, x, cols, n);
     } else {
         project_rows<N, WR, false>(part, first, x, cols, n);
     }

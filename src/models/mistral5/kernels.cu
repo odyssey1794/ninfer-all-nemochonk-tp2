@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "ops/linear/sm70/sm70_gemm.h"
+#include "ops/linear/sm70/sm70_bf16_f16.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -532,7 +533,7 @@ std::size_t linear_fp16_scratch_bytes(int rows, int cols, int n) {
 
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* scratch, std::size_t scratch_bytes, float* out_plane,
-                 int out_plane_values, cudaStream_t stream, bool reuse_x) {
+                 int out_plane_values, cudaStream_t stream, bool reuse_x, bool f16_weights) {
     auto* const bytes = static_cast<std::byte*>(scratch);
     const std::size_t act = ops::detail::sm70::activation_bytes(cols, n);
     if (scratch_bytes <= act) { throw std::logic_error("Mistral 5 Nano: fp16 product scratch"); }
@@ -546,19 +547,71 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
     for (int first = 0; first < rows; first += band) {
         const int count = std::min(band, rows - first);
         const B* wband  = static_cast<const B*>(weights) + std::int64_t(first) * cols;
+        const __half* hband = static_cast<const __half*>(weights) + std::int64_t(first) * cols;
         // The FP16 activation plane at the head of `scratch` serves every band and, when the
         // caller says so, every projection of the same input.
         const bool convert_x = !(reuse_x || first > 0);
         if (fp32) {
-            ops::detail::sm70::bf16_product(wband, count, cols, x, n,
-                                            static_cast<float*>(y) + first, stride, bytes, stream,
-                                            convert_x);
+            if (f16_weights) {
+                ops::detail::sm70::f16_product(hband, count, cols, x, n,
+                                               static_cast<float*>(y) + first, stride, bytes,
+                                               stream, convert_x);
+            } else {
+                ops::detail::sm70::bf16_product(wband, count, cols, x, n,
+                                                static_cast<float*>(y) + first, stride, bytes,
+                                                stream, convert_x);
+            }
         } else {
-            ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
-                                            stream, convert_x);
+            if (f16_weights) {
+                ops::detail::sm70::f16_product(hband, count, cols, x, n, out_plane, count, bytes,
+                                               stream, convert_x);
+            } else {
+                ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
+                                                stream, convert_x);
+            }
             round_kernel<<<dim3((count + 255) / 256, n), 256, 0, stream>>>(
                 out_plane, static_cast<B*>(y) + first, count, stride);
         }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+// Eight values per thread: one 16-byte BF16 load, one 16-byte FP16 store, the wide products'
+// saturation (sm70::bf16x2_to_f16x2).
+__global__ void dense_to_f16_kernel(const uint4* __restrict__ from, uint4* __restrict__ to,
+                                    std::int64_t vectors) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < vectors) {
+        const uint4 v = from[i];
+        to[i]         = make_uint4(ops::detail::sm70::bf16x2_to_f16x2(v.x),
+                                   ops::detail::sm70::bf16x2_to_f16x2(v.y),
+                                   ops::detail::sm70::bf16x2_to_f16x2(v.z),
+                                   ops::detail::sm70::bf16x2_to_f16x2(v.w));
+    }
+}
+
+__global__ void dense_to_f16_scalar_kernel(__nv_bfloat16* p, std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        __nv_bfloat16* at = p + i;
+        __half h          = __float2half_rn(__bfloat162float(*at));
+        *reinterpret_cast<__half*>(at) = h;
+    }
+}
+
+} // namespace
+
+void dense_to_f16(Weight weights, std::int64_t values, cudaStream_t stream) {
+    auto* const p = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(weights));
+    if ((reinterpret_cast<std::uintptr_t>(p) % 16) == 0 && (values % 8) == 0) {
+        const std::int64_t vectors = values / 8;
+        dense_to_f16_kernel<<<unsigned((vectors + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(p), reinterpret_cast<uint4*>(p), vectors);
+    } else {
+        dense_to_f16_scalar_kernel<<<unsigned((values + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(p), values);
     }
     CUDA_CHECK(cudaGetLastError());
 }

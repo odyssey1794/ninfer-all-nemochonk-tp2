@@ -208,4 +208,17 @@ void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, con
     bf16_product(w, rows, k, x, tokens, out, ldc, scratch, stream, true);
 }
 
+void f16_product(const __half* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                 std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                 cudaStream_t stream, bool convert_x) {
+    auto* const x16 = static_cast<__half*>(scratch);
+    if (convert_x) { convert_activation(x, k, tokens, x16, stream); }
+    gemm(w, rows, k, x16, tokens, out, ldc, stream);
+    constexpr std::int32_t kThreads = 256;
+    add_saturated_kernel<<<static_cast<unsigned>((rows + kThreads - 1) / kThreads), kThreads, 0,
+                           stream>>>(w, Saturation{x, beyond_columns(x16, k, tokens), k}, rows,
+                                     tokens, out, ldc);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail::sm70

@@ -16,6 +16,10 @@ using Weight = const void*;
 struct Matrix {
     Weight data{};
     bool coded          = false;
+    // On Volta/Turing the executor converts the dense matrices to FP16 in place at start-up
+    // (same bytes per value): the wide products then skip the per-call weight conversion and the
+    // decode projections read FP16.
+    mutable bool f16    = false;
     std::int64_t values = 0; // rows times columns
 
     explicit operator bool() const { return data; }
