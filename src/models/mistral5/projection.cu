@@ -133,7 +133,8 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
         for (int t = 0; t < N; ++t) {
             const float z = warp_sum(sum[r][t]);
             if (lane || t >= n || first + r >= part.rows) { continue; }
-            const std::int64_t at = std::int64_t(t) * part.rows + first + r;
+            const std::int64_t at =
+                std::int64_t(t) * (part.stride > 0 ? part.stride : part.rows) + first + r;
             if (part.fp32) {
                 static_cast<float*>(part.out)[at] = z;
             } else {

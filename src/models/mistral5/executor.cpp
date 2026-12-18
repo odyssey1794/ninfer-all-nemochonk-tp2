@@ -80,6 +80,9 @@ struct Executor::Impl {
     DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
     DeviceBuffer draft_head, draft_act; // Q5_0 draft copy of the logits head (no proposal head)
     DeviceBuffer attention_split; // merge parts of a split SIMT attention call of a few tokens
+    cudaEvent_t head_begin = nullptr, head_done = nullptr; // TP head split: x ready / peer rows done
+    bool head_split_ready = false;
+    DeviceBuffer head_x, head_hi; // rank 1's copy of the state rows and its half of the logits
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
@@ -366,6 +369,23 @@ struct Executor::Impl {
                 lane.helds[block] = DeviceBuffer(flags.size() * sizeof(int));
                 lane.helds[block].copy_from_host(flags.data(), flags.size() * sizeof(int));
             }
+        }
+        if (model.head_peer && model.head_split > 0 && device.size() > 1) {
+            // The verify head split's events and rank 1's local buffers: a kernel writing its rows
+            // straight into rank 0's logits through peer memory is slow (2-byte stores per row),
+            // so rank 1 works in its own memory and one 2-D peer copy moves the rows over.
+            {
+                RankBinding bind(device, 0);
+                CUDA_CHECK(cudaEventCreateWithFlags(&head_begin, cudaEventDisableTiming));
+            }
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaEventCreateWithFlags(&head_done, cudaEventDisableTiming));
+                head_x  = DeviceBuffer(std::size_t(kernels::projection_tokens) * hidden * sizeof(B));
+                head_hi = DeviceBuffer(std::size_t(kernels::projection_tokens) *
+                                       std::size_t(vocab - model.head_split) * sizeof(B));
+            }
+            head_split_ready = true;
         }
         memory.workspace_bytes += expert_pack.bytes;
     }
@@ -1077,8 +1097,37 @@ struct Executor::Impl {
                 }
             }
             if (kept) {
-                linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                const B* xh = x + (outputs - kept) * hidden;
+                if (head_split_ready && kept <= kernels::projection_tokens && hidden % 256 == 0 &&
+                    model.head_split % 256 == 0) {
+                    // Both cards take half of the head's rows: rank 0 on the main stream, rank 1 on
+                    // its lane stream, reading x of rank 0's buffer and writing its rows of the
+                    // logits into rank 0's buffer through peer memory.
+                    B* out = static_cast<B*>(logits.p) + std::int64_t(first) * vocab;
+                    CUDA_CHECK(cudaMemcpyPeerAsync(head_x.p, 1, xh, 0,
+                                                   std::size_t(kept) * hidden * sizeof(B), stream));
+                    CUDA_CHECK(cudaEventRecord(head_begin, stream));
+                    const kernels::Projection lo{model.head, out, model.head_split, false, vocab};
+                    kernels::project(&lo, 1, xh, hidden, kept, stream);
+                    {
+                        RankBinding bind(context, 1);
+                        const cudaStream_t s1 = expert_lanes[1].stream;
+                        CUDA_CHECK(cudaStreamWaitEvent(s1, head_begin, 0));
+                        const kernels::Projection hi{model.head_peer, head_hi.p,
+                                                     vocab - model.head_split, false, 0};
+                        kernels::project(&hi, 1, static_cast<const B*>(head_x.p), hidden, kept, s1);
+                        CUDA_CHECK(cudaEventRecord(head_done, s1));
+                    }
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, head_done, 0));
+                    const std::size_t tail = std::size_t(vocab - model.head_split) * sizeof(B);
+                    CUDA_CHECK(cudaMemcpy2DAsync(out + model.head_split,
+                                                 std::size_t(vocab) * sizeof(B), head_hi.p, tail,
+                                                 tail, std::size_t(kept), cudaMemcpyDeviceToDevice,
+                                                 stream));
+                } else {
+                    linear(model.head, xh, static_cast<B*>(logits.p) + first * vocab, vocab, hidden,
+                           kept);
+                }
             }
         }
         if (reads_ahead) { ahead->join(stream); }

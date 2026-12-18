@@ -25,6 +25,8 @@ struct Model {
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
+    Matrix head_peer{};  // TP: the logits head rows [head_split, vocab) on rank 1
+    int head_split = 0;  // rows of head on rank 0 when head_peer is bound; 0 otherwise
     bool coded = false; // some matrix is (Matrix::coded)
     // Values of the largest coded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;

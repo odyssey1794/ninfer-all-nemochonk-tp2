@@ -139,6 +139,7 @@ struct Projection {
     void* out = nullptr;
     int rows  = 0;
     bool fp32 = false;
+    int stride = 0; // values between two tokens' rows of `out`; 0 = rows
 };
 
 inline constexpr int projection_parts = 6, projection_tokens = 8;

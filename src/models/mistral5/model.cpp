@@ -121,6 +121,25 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
              host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     bind(out.head, "output/weight", {vocab, hidden});
+    if (!out.expert_owners.empty() && std::int64_t(vocab) * hidden == out.head.values) {
+        // Expert parallelism also splits the verify logits head's rows over the two ranks: rank 1
+        // holds the upper half as its own device piece, so a verify step's head product runs on
+        // both cards. (The full head stays on rank 0 for the draft copy and wide calls.)
+        const auto& bindings = reader.directory().bindings;
+        const auto found     = bindings.find(component + "output/weight");
+        if (found != bindings.end() && !found->second.parts.empty()) {
+            const int half = vocab / 2 / 128 * 128;
+            artifact::ObjectSelection selection;
+            selection.rows.emplace_back(std::uint64_t(half), std::uint64_t(vocab));
+            selection.columns.emplace_back(0, std::uint64_t(hidden));
+            out.head_split = half;
+            out.head_peer.coded  = out.head.coded;
+            out.head_peer.values = std::int64_t(vocab - half) * hidden;
+            pending.emplace_back(&out.head_peer.data,
+                                 binder.select_device(found->second.parts.front().object,
+                                                      std::move(selection), 1));
+        }
+    }
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
