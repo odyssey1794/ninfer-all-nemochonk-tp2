@@ -156,6 +156,7 @@ __global__ void __launch_bounds__(Output ? value : kColumns, 1)
                 dot            = fmaf(f.y, s[i + 1], dot);
                 dot            = fmaf(f.z, s[i + 2], dot);
                 dot            = fmaf(f.w, s[i + 3], dot);
+                if ((i & 63) == 60) { __threadfence_block(); }
             }
             const B target    = r == 0 ? z.v[0] : r == 1 ? z.v[1] : z.v[2];
             const B gate      = r == 0 ? z.beta[0] : r == 1 ? z.beta[1] : z.beta[2];
@@ -168,6 +169,7 @@ __global__ void __launch_bounds__(Output ? value : kColumns, 1)
                 s[i + 1]       = fmaf(scale, f.y, s[i + 1]);
                 s[i + 2]       = fmaf(scale, f.z, s[i + 2]);
                 s[i + 3]       = fmaf(scale, f.w, s[i + 3]);
+                if ((i & 63) == 60) { __threadfence_block(); }
             }
         }
         if constexpr (Output) {
