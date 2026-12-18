@@ -105,6 +105,7 @@ struct Executor::Impl {
     DeviceContext& context;
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     std::vector<ExpertLane> expert_lanes;
+    std::size_t pending_slot = 0; // experts_begin's exchange slot
     DeviceBuffer expert_pack;
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
@@ -752,13 +753,14 @@ struct Executor::Impl {
         kernels::combine_partial(products, weights, local, partial, n, lane.stream);
     }
 
-    // Expert parallelism's MoE call: rank 0 sends the down rows, ids and weights; every peer
-    // runs the pairs its experts own and replies its FP32 partial latent sum; rank 0 runs its
-    // own, adds the parts and normalizes the sum into `x` (the combined latent rows).
-    void experts_parallel(const Layer& l, const B* down, B* sum, const float* share, int n) {
-        const auto layout            = expert_pack_layout(n);
-        const std::size_t part_bytes = std::size_t(n) * latent * sizeof(float);
-        auto* pack                   = static_cast<std::byte*>(expert_pack.p);
+    // Expert parallelism's MoE call, in two halves around the layer's mixer and shared MLP:
+    // `experts_begin` has rank 0 send the down rows, ids and weights and queues every peer's part
+    // on its own stream; `experts_end` runs rank 0's own part, collects the replies, adds the
+    // parts and normalizes the sum into `x` (the combined latent rows). The peers therefore run
+    // beside rank 0's dense work of the same layer.
+    void experts_begin(const Layer& l, const B* down, int n) {
+        const auto layout = expert_pack_layout(n);
+        auto* pack        = static_cast<std::byte*>(expert_pack.p);
         CUDA_CHECK(cudaMemcpyAsync(pack + layout.down, down, std::size_t(n) * latent * sizeof(B),
                                    cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(pack + layout.ids, indices.p,
@@ -767,22 +769,27 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(pack + layout.weights, weights.p,
                                    std::size_t(n) * selected * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream));
-        const std::size_t slot = expert_exchange->send(pack, layout.bytes, stream);
+        pending_slot = expert_exchange->send(pack, layout.bytes, stream);
         for (std::size_t r = 1; r < expert_lanes.size(); ++r) {
             RankBinding bind(context, r);
             ExpertLane& lane = expert_lanes[r];
             auto* input      = static_cast<std::byte*>(
-                expert_exchange->receive(r, layout.bytes, slot, lane.stream));
+                expert_exchange->receive(r, layout.bytes, pending_slot, lane.stream));
             expert_part(l, lane, reinterpret_cast<const B*>(input + layout.down),
                         reinterpret_cast<const int*>(input + layout.ids),
                         reinterpret_cast<const float*>(input + layout.weights),
                         static_cast<float*>(expert_exchange->part(r)), n);
-            expert_exchange->reply(r, part_bytes, slot, lane.stream);
+            expert_exchange->reply(r, std::size_t(n) * latent * sizeof(float), pending_slot,
+                                   lane.stream);
         }
-        ExpertLane& own = expert_lanes[0];
-        auto* partial   = static_cast<float*>(own.partial.p);
+    }
+
+    void experts_end(const Layer& l, const B* down, B* sum, const float* share, int n) {
+        const std::size_t part_bytes = std::size_t(n) * latent * sizeof(float);
+        ExpertLane& own              = expert_lanes[0];
+        auto* partial                = static_cast<float*>(own.partial.p);
         expert_part(l, own, down, static_cast<const int*>(indices.p), share, partial, n);
-        for (void* received : expert_exchange->collect(part_bytes, slot, stream)) {
+        for (void* received : expert_exchange->collect(part_bytes, pending_slot, stream)) {
             kernels::add_partial(partial, static_cast<const float*>(received), n * latent, stream);
         }
         kernels::combine_norm(partial, l.latent_norm, sum, n, stream);
@@ -801,7 +808,7 @@ struct Executor::Impl {
         const auto* share = static_cast<const float*>(weights.p);
         B* products       = tmp + n * selected * width;
         if (model.expert_parallel()) {
-            experts_parallel(l, down, sum, share, n);
+            experts_end(l, down, sum, share, n);
         } else if (delivery && narrow(n)) {
             // The experts at hand run while the others arrive or the CPU computes them.
             const auto stage = [&](const int* ids) {
@@ -902,6 +909,7 @@ struct Executor::Impl {
             fork_experts(l, routed, 1);
         } else {
             route(l, routed, down, 1);
+            if (model.expert_parallel()) { experts_begin(l, down, 1); }
         }
         kernels::residual_norm(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
         mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
@@ -991,6 +999,7 @@ struct Executor::Impl {
                     fork_experts(l, routed, n);
                 } else {
                     route(l, routed, down, n);
+                    if (model.expert_parallel()) { experts_begin(l, down, n); }
                 }
             }
             if (l.kind != '-') {
