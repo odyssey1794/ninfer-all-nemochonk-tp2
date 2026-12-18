@@ -207,7 +207,7 @@ struct Executor::Impl {
                              kernels::linear_fp16_scratch_bytes(hidden, 12288, chunk)) +
                         1024);
         }
-        reserve(attention_split, std::size_t(2) << 20);
+        reserve(attention_split, std::size_t(4) << 20);
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));

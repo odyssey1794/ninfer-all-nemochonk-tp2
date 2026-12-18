@@ -677,7 +677,7 @@ void attend(Attention a, B* cache, const int* position, int limit, int rows, flo
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
         int pieces = 1;
-        while (pieces < 8 && n * 16 * pieces < 320) { pieces *= 2; }
+        while (pieces < 64 && n * 16 * pieces < 2048) { pieces *= 2; }
         if (pieces == 1) {
             attention_kernel<<<n * 8, 256, 0, stream>>>(a, cache, position);
         } else {
