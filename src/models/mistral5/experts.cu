@@ -579,23 +579,24 @@ __global__ void __launch_bounds__(256) prepacked_moe_kernel(
 #endif
 }
 
-// Few pairs on Volta from the prepacked layout: block (row tile of 32, pair), four warps
-// splitting the K groups; lane l owns row col(l).
+// Few pairs on Volta from the prepacked layout: block (row tile of 32, pair), eight warps
+// splitting the K groups; lane l owns row col(l). Eight warps (not four) because a verify batch
+// offers only ~300 active blocks: twice the warps keep the SM's issue and memory slots busy.
 template <int K, int N, bool Up>
-__global__ void __launch_bounds__(128) pk_narrow_kernel(const void* const* __restrict__ table,
+__global__ void __launch_bounds__(512) pk_narrow_kernel(const void* const* __restrict__ table,
                                                         const int* __restrict__ ids,
                                                         const B* __restrict__ x,
                                                         B* __restrict__ y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int G = K / 16, kTiles = N / 32;
     __shared__ float xs[K];
-    __shared__ float part[4][32];
+    __shared__ float part[16][32];
     const int pair = int(blockIdx.y), e = ids[pair];
     if (e < 0) { return; }
     const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const auto* from = reinterpret_cast<const uint2*>(
         x + std::int64_t(Up ? pair / selected : pair) * K);
-    for (int i = tid; i < K / 4; i += 128) {
+    for (int i = tid; i < K / 4; i += 512) {
         const uint2 bits = from[i];
         reinterpret_cast<float4*>(xs)[i] =
             make_float4(pk_pair_lo(bits.x), pk_pair_hi(bits.x), pk_pair_lo(bits.y),
@@ -609,7 +610,7 @@ __global__ void __launch_bounds__(128) pk_narrow_kernel(const void* const* __res
     const uint2* cb         = codes + std::size_t(tile) * G * 32 + lane;
     const std::uint8_t* sb  = scales + std::size_t(tile) * (G / 2) * 32 + lane;
     float acc = 0.f;
-    for (int g = warp; g < G; g += 4) {
+    for (int g = warp; g < G; g += 16) {
         const uint2 q     = cb[std::size_t(g) * 32];
         const unsigned se = sb[std::size_t(g >> 1) * 32];
         const float sff   = se ? __uint_as_float((unsigned(se) + 14u) << 23) : 0x1p-113f;
@@ -627,7 +628,10 @@ __global__ void __launch_bounds__(128) pk_narrow_kernel(const void* const* __res
     part[warp][lane] = acc;
     __syncthreads();
     if (warp == 0) {
-        const float sum = (part[0][lane] + part[1][lane]) + (part[2][lane] + part[3][lane]);
+        float sum = (part[0][lane] + part[1][lane]) + (part[2][lane] + part[3][lane]);
+        sum += (part[4][lane] + part[5][lane]) + (part[6][lane] + part[7][lane]);
+        sum += (part[8][lane] + part[9][lane]) + (part[10][lane] + part[11][lane]);
+        sum += (part[12][lane] + part[13][lane]) + (part[14][lane] + part[15][lane]);
         const int row   = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
         y[std::int64_t(pair) * N + tile * 32 + row] =
             __float2bfloat16_rn(Up ? relu2(sum) : sum);
@@ -652,9 +656,9 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 void narrow_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
                     B* intermediate, B* products, int n, cudaStream_t stream, bool prepacked) {
     if (prepacked) {
-        pk_narrow_kernel<latent, width, true><<<dim3(width / 32, n * selected), 128, 0, stream>>>(
+        pk_narrow_kernel<latent, width, true><<<dim3(width / 32, n * selected), 512, 0, stream>>>(
             table, ids, input, intermediate);
-        pk_narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+        pk_narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 512, 0, stream>>>(
             table, ids, intermediate, products);
     } else {
         narrow_kernel<latent, width, true>
