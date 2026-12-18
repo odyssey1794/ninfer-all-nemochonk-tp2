@@ -1,6 +1,7 @@
 #include "models/mistral5/executor.h"
 
 #include "core/decode_graph.h"
+#include "core/expert_parallel.h"
 #include "models/weight_read_ahead.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -11,6 +12,7 @@
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/linear.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -89,6 +91,19 @@ struct Executor::Impl {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
+    // Expert parallelism (`--tensor-parallel`): rank 0 runs every layer; the ranks past it hold
+    // ranges of the routed experts of every MoE block, receive each call's expert input through
+    // ExpertParallelExchange, run the pairs their experts own and reply their FP32 partial
+    // latent sum. `expert_lanes` holds one lane per rank (rank 0's own share included).
+    struct ExpertLane {
+        cudaStream_t stream = nullptr;
+        std::vector<DeviceBuffer> tables, helds; // [MoE block]: 4*experts pointers, INT32 flags
+        DeviceBuffer intermediate, products, routing, partial, ids_local;
+    };
+    DeviceContext& context;
+    std::unique_ptr<ExpertParallelExchange> expert_exchange;
+    std::vector<ExpertLane> expert_lanes;
+    DeviceBuffer expert_pack;
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
     static constexpr std::uint32_t kGraphTokens = 4;
@@ -153,7 +168,8 @@ struct Executor::Impl {
 
     Impl(const Model& m, DeviceContext& device, Options opt)
         : model(m), options(std::move(opt)), stream(device.entry().stream),
-          tensor_cores(device.entry().compute_capability() >= 80), sequences(options.sequences) {
+          tensor_cores(device.entry().compute_capability() >= 80), sequences(options.sequences),
+          context(device) {
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
             constexpr std::size_t kMost = std::size_t(1) << 30;
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
@@ -262,6 +278,70 @@ struct Executor::Impl {
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
         }
+        if (m.expert_parallel()) { allocate_expert_parallel(device); }
+    }
+
+    // MXFP4 row bytes: 17-byte blocks of 32 columns (an E8M0 scale and 32 E2M1 codes).
+    static std::size_t mxfp4_row_bytes(std::size_t columns) { return columns / 32 * 17; }
+
+    // Bytes of one expert-parallel call: the down rows [n][latent] BF16, the ids [n*selected]
+    // INT32 and the weights [n*selected] FP32, each 256-byte aligned.
+    struct ExpertPack {
+        std::size_t down = 0, ids = 0, weights = 0, bytes = 0;
+    };
+    static ExpertPack expert_pack_layout(int n) {
+        const auto up = [](std::size_t v) { return (v + 255) / 256 * 256; };
+        ExpertPack p;
+        p.ids     = up(std::size_t(n) * latent * sizeof(B));
+        p.weights = up(p.ids + std::size_t(n) * selected * sizeof(int));
+        p.bytes   = up(p.weights + std::size_t(n) * selected * sizeof(float));
+        return p;
+    }
+
+    // The exchange, one lane per rank, and per MoE block each rank's expert pointer table
+    // (global expert id -> its piece of the row) and held flags.
+    void allocate_expert_parallel(DeviceContext& device) {
+        const int most         = int(options.prefill_chunk);
+        const std::size_t part = std::size_t(most) * latent * sizeof(float);
+        expert_exchange =
+            std::make_unique<ExpertParallelExchange>(device, expert_pack_layout(most).bytes, part);
+        expert_pack      = DeviceBuffer(expert_pack_layout(most).bytes);
+        const std::size_t pairs  = std::size_t(most) * selected;
+        const std::size_t blocks = model.expert_shares.size();
+        expert_lanes.resize(device.size());
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            RankBinding bind(device, r);
+            ExpertLane& lane = expert_lanes[r];
+            lane.stream      = r == 0 ? stream : nullptr;
+            if (r > 0) { CUDA_CHECK(cudaStreamCreateWithFlags(&lane.stream, cudaStreamNonBlocking)); }
+            lane.intermediate = DeviceBuffer(pairs * width * sizeof(B));
+            lane.products     = DeviceBuffer(pairs * latent * sizeof(B));
+            lane.routing      = DeviceBuffer(kernels::expert_workspace_bytes(most));
+            lane.partial      = DeviceBuffer(std::size_t(most) * latent * sizeof(float));
+            lane.ids_local    = DeviceBuffer(pairs * sizeof(int));
+            lane.tables.resize(blocks);
+            lane.helds.resize(blocks);
+            for (std::size_t block = 0; block < blocks; ++block) {
+                const auto held   = model.experts_held(block, r);
+                const auto& share = model.expert_shares[block][r];
+                std::vector<const void*> table(4 * std::size_t(experts), nullptr);
+                std::vector<int> flags(std::size_t(experts), 0);
+                for (std::size_t i = 0; i < held.size(); ++i) {
+                    const std::uint32_t e = held[i];
+                    table[e]              = static_cast<const std::byte*>(share.w1) +
+                                            std::int64_t(i) * width * mxfp4_row_bytes(latent);
+                    table[3 * std::size_t(experts) + e] =
+                        static_cast<const std::byte*>(share.w2) +
+                        std::int64_t(i) * latent * mxfp4_row_bytes(width);
+                    flags[e] = 1;
+                }
+                lane.tables[block] = DeviceBuffer(table.size() * sizeof(void*));
+                lane.tables[block].copy_from_host(table.data(), table.size() * sizeof(void*));
+                lane.helds[block] = DeviceBuffer(flags.size() * sizeof(int));
+                lane.helds[block].copy_from_host(flags.data(), flags.size() * sizeof(int));
+            }
+        }
+        memory.workspace_bytes += expert_pack.bytes;
     }
 
     struct Rows {
@@ -630,6 +710,62 @@ struct Executor::Impl {
         }
     }
 
+    // One rank's share of a MoE call: the products of the pairs whose expert the rank holds
+    // (the others become -1), and the FP32 latent sum of those pairs into `partial`.
+    void expert_part(const Layer& l, ExpertLane& lane, const B* input, const int* ids,
+                     const float* weights, float* partial, int n) {
+        const int count = n * selected;
+        auto* local     = static_cast<int*>(lane.ids_local.p);
+        ops::gguf::moe_keep_experts(ids, count, static_cast<const int*>(lane.helds.at(l.bank).p),
+                                    local, lane.stream);
+        const auto* table = static_cast<const void* const*>(lane.tables.at(l.bank).p);
+        auto* inter       = static_cast<B*>(lane.intermediate.p);
+        auto* products    = static_cast<B*>(lane.products.p);
+        if (!narrow(n)) {
+            kernels::grouped_experts(l, table, local, input, inter, products, lane.routing.p, n,
+                                     lane.stream);
+        } else {
+            kernels::narrow_experts(l, table, local, input, inter, products, n, lane.stream);
+        }
+        kernels::combine_partial(products, weights, local, partial, n, lane.stream);
+    }
+
+    // Expert parallelism's MoE call: rank 0 sends the down rows, ids and weights; every peer
+    // runs the pairs its experts own and replies its FP32 partial latent sum; rank 0 runs its
+    // own, adds the parts and normalizes the sum into `x` (the combined latent rows).
+    void experts_parallel(const Layer& l, const B* down, B* sum, const float* share, int n) {
+        const auto layout            = expert_pack_layout(n);
+        const std::size_t part_bytes = std::size_t(n) * latent * sizeof(float);
+        auto* pack                   = static_cast<std::byte*>(expert_pack.p);
+        CUDA_CHECK(cudaMemcpyAsync(pack + layout.down, down, std::size_t(n) * latent * sizeof(B),
+                                   cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(pack + layout.ids, indices.p,
+                                   std::size_t(n) * selected * sizeof(int), cudaMemcpyDeviceToDevice,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(pack + layout.weights, weights.p,
+                                   std::size_t(n) * selected * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+        const std::size_t slot = expert_exchange->send(pack, layout.bytes, stream);
+        for (std::size_t r = 1; r < expert_lanes.size(); ++r) {
+            RankBinding bind(context, r);
+            ExpertLane& lane = expert_lanes[r];
+            auto* input      = static_cast<std::byte*>(
+                expert_exchange->receive(r, layout.bytes, slot, lane.stream));
+            expert_part(l, lane, reinterpret_cast<const B*>(input + layout.down),
+                        reinterpret_cast<const int*>(input + layout.ids),
+                        reinterpret_cast<const float*>(input + layout.weights),
+                        static_cast<float*>(expert_exchange->part(r)), n);
+            expert_exchange->reply(r, part_bytes, slot, lane.stream);
+        }
+        ExpertLane& own = expert_lanes[0];
+        auto* partial   = static_cast<float*>(own.partial.p);
+        expert_part(l, own, down, static_cast<const int*>(indices.p), share, partial, n);
+        for (void* received : expert_exchange->collect(part_bytes, slot, stream)) {
+            kernels::add_partial(partial, static_cast<const float*>(received), n * latent, stream);
+        }
+        kernels::combine_norm(partial, l.latent_norm, sum, n, stream);
+    }
+
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? 12288 : width;
         linear(l.up, x, tmp, dim, hidden, n);
@@ -642,7 +778,9 @@ struct Executor::Impl {
         const auto table  = delivery ? delivery->tables(l.bank) : nullptr;
         const auto* share = static_cast<const float*>(weights.p);
         B* products       = tmp + n * selected * width;
-        if (delivery && narrow(n)) {
+        if (model.expert_parallel()) {
+            experts_parallel(l, down, sum, share, n);
+        } else if (delivery && narrow(n)) {
             // The experts at hand run while the others arrive or the CPU computes them.
             const auto stage = [&](const int* ids) {
                 kernels::narrow_experts(l, table, ids, down, tmp, products, n, stream);
@@ -685,7 +823,9 @@ struct Executor::Impl {
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
-    bool forks(int n) const { return side.stream && n <= kernels::projection_tokens; }
+    bool forks(int n) const {
+        return side.stream && !model.expert_parallel() && n <= kernels::projection_tokens;
+    }
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.

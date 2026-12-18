@@ -171,6 +171,44 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
     }
 }
 
+// Expert parallelism: the part of a token's weighted latent sum that one rank's experts
+// contribute (ids[pair] < 0 marks a pair another rank holds; combine() accumulates all ten
+// pairs in one kernel). The parts add in FP32 and the sum is normalized by norm_kernel.
+__global__ void partial_kernel(const B* products, const float* weights, const int* ids,
+                               float* out) {
+    int t = blockIdx.x;
+    for (int j = 0; j < 3; ++j) {
+        int i   = j * 256 + threadIdx.x;
+        float z = 0;
+        for (int k = 0; k < selected; ++k) {
+            const int pair = t * selected + k;
+            if (ids[pair] < 0) { continue; }
+            z += weights[pair] * get(products, pair * latent + i);
+        }
+        out[t * latent + i] = z;
+    }
+}
+
+__global__ void add_kernel(float* into, const float* from, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) { into[i] += from[i]; }
+}
+
+__global__ void norm_kernel(const float* z, Weight norm, B* y) {
+    int t = blockIdx.x;
+    float vals[3], sq = 0.f;
+    for (int j = 0; j < 3; ++j) {
+        int i   = j * 256 + threadIdx.x;
+        vals[j] = z[t * latent + i];
+        sq += vals[j] * vals[j];
+    }
+    float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
+    for (int j = 0; j < 3; ++j) {
+        int i             = j * 256 + threadIdx.x;
+        y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
+    }
+}
+
 // Keep the last three raw projections, independent of prompt chunk boundaries.
 template <int Dim>
 __global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
@@ -464,6 +502,22 @@ void moe(const Layer& l, const void* const* table, const int* ids, const float* 
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
              cudaStream_t stream) {
     combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void combine_partial(const B* products, const float* weights, const int* ids, float* out, int n,
+                     cudaStream_t stream) {
+    partial_kernel<<<n, 256, 0, stream>>>(products, weights, ids, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void combine_norm(const float* z, Weight norm, B* result, int n, cudaStream_t stream) {
+    norm_kernel<<<n, 256, 0, stream>>>(z, norm, result);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void add_partial(float* into, const float* from, int count, cudaStream_t stream) {
+    add_kernel<<<(count + 255) / 256, 256, 0, stream>>>(into, from, count);
     CUDA_CHECK(cudaGetLastError());
 }
 

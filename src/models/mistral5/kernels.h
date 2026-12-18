@@ -54,6 +54,12 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 // The weighted and normalized latent sum of each token's products.
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              cudaStream_t stream);
+// Expert parallelism: one rank's share of the weighted latent sum (pairs with ids < 0 belong
+// to another rank), the add of the ranks' shares in FP32, and the normalized latent sum.
+void combine_partial(const B* products, const float* weights, const int* ids, float* out, int n,
+                     cudaStream_t stream);
+void combine_norm(const float* z, Weight norm, B* result, int n, cudaStream_t stream);
+void add_partial(float* into, const float* from, int count, cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
                      B* intermediate, B* products, void* workspace, int n, cudaStream_t stream);
 

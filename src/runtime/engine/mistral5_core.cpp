@@ -1,6 +1,8 @@
 #include "runtime/engine/mistral5_core.h"
 
 #include "core/startup.h"
+#include "core/tensor_parallel.h"
+#include "core/tensor_split.h"
 #include "models/expert_profile.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -8,6 +10,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/weight_values.h"
 
+#include <algorithm>
 #include <set>
 
 namespace ninfer::runtime {
@@ -25,7 +28,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
-    if (device.size() != 1 || options.tensor_parallel ||
+    if ((options.tensor_parallel ? device.size() < 2 : device.size() != 1) ||
+        (options.tensor_parallel && (options.enable_vision ||
+                                     options.expert_residency != ExpertResidency::Device)) ||
         (options.enable_vision && options.vision_residency != VisionResidency::Auto &&
          options.vision_residency != VisionResidency::Resident) ||
         (!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
@@ -35,7 +40,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         spec.draft_experts || !spec.draft_model.empty() ||
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
         throw std::invalid_argument(
-            "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts");
+            "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts, or "
+            "divides its routed experts over several with --tensor-parallel (device experts, no "
+            "vision)");
     }
     const float floor = spec.draft_min_p.value_or(0.0F);
     if (!(floor >= 0.0F && floor <= 1.0F) || (!mtp && floor > 0.0F)) {
@@ -80,11 +87,30 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "whole vocabulary");
     }
     install_device_route_profile_for(options, device);
+    // Expert parallelism (--tensor-parallel): rank 0 runs everything that is not a routed expert;
+    // the routed experts of every MoE block divide over the ranks (256/256 for two).
+    models::ExpertOwners owners;
+    if (options.tensor_parallel) {
+        std::vector<double> split = options.tensor_split;
+        if (!split.empty() && split.size() != device.size()) {
+            throw std::invalid_argument("--tensor-split needs one share per device rank");
+        }
+        if (split.empty()) {
+            split = default_expert_split(reader, rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        const std::size_t blocks =
+            std::size_t(std::count(std::begin(pattern), std::end(pattern) - 1, 'E')) + (mtp ? 1 : 0);
+        owners = models::place_experts(experts, blocks,
+                               split_shares(experts, unit_positions(experts, 1), split), {});
+        const auto described = models::describe_expert_owners(owners, {});
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano expert parallelism: %s", described.c_str());
+    }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
                       mtp, draft_head, options.enable_vision,
                       options.embedding_residency == EmbeddingResidency::Host, device,
-                      &options.startup_observer);
+                      &options.startup_observer, std::move(owners));
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {
@@ -124,7 +150,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5 Nano");
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
-    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.cuda_graphs = !options.tensor_parallel && resolve_cuda_graphs(options, !model->banks.empty());
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;

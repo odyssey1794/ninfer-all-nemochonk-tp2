@@ -17,10 +17,25 @@ bool is_mistral5(const artifact::Reader& reader) {
                nlohmann::json::array({"Mistral5ForCausalLM"});
 }
 
+std::vector<double> default_expert_split(const artifact::Reader& reader,
+                                         std::span<const std::uint64_t> free_bytes,
+                                         std::span<const double> speed) {
+    return models::default_expert_split(
+        reader,
+        [](std::string_view name) {
+            return name.starts_with("text/") || name.starts_with("mtp/");
+        },
+        [](std::string_view name) {
+            return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
+        },
+        free_bytes, speed);
+}
+
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             bool mtp, bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer) {
+                            DeviceContext& device, const StartupObserver* observer,
+                            ExpertOwners owners) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -49,6 +64,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     auto model        = std::make_unique<Model>();
     auto& out         = *model;
     out.placement     = placement;
+    out.expert_owners = std::move(owners);
     out.identity.name = reader.directory().metadata.value("name", std::string("Mistral 5 Nano"));
     out.identity.artifact_id = reader.artifact_id();
     artifact::Binder binder(reader);
@@ -108,6 +124,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
+    if (!out.expert_owners.empty()) { out.expert_shares.reserve(out.expert_owners.size()); }
     out.layers.reserve(sizeof(pattern));
     const int count = int(sizeof(pattern)) - 1;
     for (int i = 0; i < count + int(mtp); ++i) {
@@ -190,13 +207,49 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         bind(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent});
         bind(l.up, p + "shared_experts/w1/weight", {width, hidden});
         bind(l.down, p + "shared_experts/w2/weight", {hidden, width});
-        const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
-                           : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
-                                                                : artifact::Residency::Values;
-        auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4, where);
-        auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4, where);
-        if (where != artifact::Residency::Device) {
-            banks.push_back({std::move(w1), std::move(w2)});
+        if (!out.expert_owners.empty()) {
+            // Expert parallelism: every rank binds a device piece of both expert banks - the rows
+            // of the expert ids it holds (out.expert_owners[block][rank], ascending).
+            const auto& held_all = out.expert_owners.at(std::size_t(l.bank));
+            out.expert_shares.emplace_back(device.size());
+            auto& shares = out.expert_shares.back();
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                const auto& held = held_all.at(r);
+                auto& share      = shares[r];
+                share.experts    = std::uint32_t(held.size());
+                const auto bind_piece = [&](Weight& slot, const std::string& name,
+                                            std::uint64_t columns, std::uint64_t rows_per_expert) {
+                    const auto& bindings = reader.directory().bindings;
+                    const auto found     = bindings.find(component + name);
+                    if (found == bindings.end()) {
+                        throw artifact::ArtifactError("missing logical parameter " + component +
+                                                      name);
+                    }
+                    const auto& whole = found->second;
+                    if (whole.parts.empty()) {
+                        throw artifact::ArtifactError(name + ": empty binding");
+                    }
+                    artifact::ObjectSelection selection;
+                    for (const std::uint32_t e : held) {
+                        selection.rows.emplace_back(std::uint64_t(e) * rows_per_expert,
+                                                    std::uint64_t(e + 1) * rows_per_expert);
+                    }
+                    selection.columns.emplace_back(0, columns);
+                    pending.emplace_back(&slot, binder.select_device(whole.parts.front().object,
+                                                                     std::move(selection), r));
+                };
+                bind_piece(share.w1, p + "experts/w1", latent, width);
+                bind_piece(share.w2, p + "experts/w2", width, latent);
+            }
+        } else {
+            const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
+                               : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
+                                                                    : artifact::Residency::Values;
+            auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4, where);
+            auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4, where);
+            if (where != artifact::Residency::Device) {
+                banks.push_back({std::move(w1), std::move(w2)});
+            }
         }
     }
     if (vision) {
@@ -244,6 +297,20 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
+    if (!out.expert_shares.empty()) {
+        // Rank 0's piece is the layer's default bank pointer (the executor selects a rank's share
+        // for the expert-parallel exchange).
+        for (auto& l : out.layers) {
+            if (l.bank >= 0) {
+                l.w1 = out.expert_shares[std::size_t(l.bank)][0].w1;
+                l.w2 = out.expert_shares[std::size_t(l.bank)][0].w2;
+            }
+        }
+        if (out.mtp && out.mtp->layer.bank >= 0) {
+            out.mtp->layer.w1 = out.expert_shares[std::size_t(out.mtp->layer.bank)][0].w1;
+            out.mtp->layer.w2 = out.expert_shares[std::size_t(out.mtp->layer.bank)][0].w2;
+        }
+    }
     out.banks = std::move(stored).resolve(reader, out.backing);
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {
