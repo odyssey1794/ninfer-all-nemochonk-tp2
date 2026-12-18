@@ -40,6 +40,10 @@ struct Model {
         Matrix patch{}, merge{}, input{}, output{};
         Weight pre{}, norm{};
         Block blocks[30]{};
+        // --vision-residency overlay: the blocks' matrices stay in pinned host memory and pass
+        // through two device slots as the tower runs; their norms and the other matrices stay on
+        // the device.
+        bool streamed = false;
     };
 
     std::optional<Vision> vision;
@@ -94,8 +98,8 @@ bool is_mistral5(const artifact::Reader& reader);
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer,
-                            ExpertOwners owners = {});
+                            bool mtp, bool draft_head, bool vision, bool stream_vision,
+                            bool host_embedding, DeviceContext& device,
+                            const StartupObserver* observer, ExpertOwners owners = {});
 
 } // namespace ninfer::models::mistral5

@@ -29,10 +29,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
     if ((options.tensor_parallel ? device.size() < 2 : device.size() != 1) ||
-        (options.tensor_parallel && (options.enable_vision ||
-                                     options.expert_residency != ExpertResidency::Device)) ||
+        (options.tensor_parallel && options.expert_residency != ExpertResidency::Device) ||
+        (options.enable_vision && options.vision_residency == VisionResidency::Cpu) ||
         (options.enable_vision && options.vision_residency != VisionResidency::Auto &&
-         options.vision_residency != VisionResidency::Resident) ||
+         options.vision_residency != VisionResidency::Resident &&
+         options.vision_residency != VisionResidency::Overlay) ||
         (!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
         (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
         spec.mtp_policy != MtpDraftPolicy::Fixed || spec.mtp_attention_window.value_or(0) ||
@@ -41,8 +42,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
         throw std::invalid_argument(
             "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts, or "
-            "divides its routed experts over several with --tensor-parallel (device experts, no "
-            "vision)");
+            "divides its routed experts over several with --tensor-parallel (device experts)");
     }
     const float floor = spec.draft_min_p.value_or(0.0F);
     if (!(floor >= 0.0F && floor <= 1.0F) || (!mtp && floor > 0.0F)) {
@@ -58,8 +58,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
         throw std::invalid_argument("Mistral 5 Nano uses NoPE with 1 to 1048576 positions");
     }
-    if (options.kv_cache != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument("Mistral 5 Nano requires --kv-dtype bf16");
+    if (options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+        options.kv_cache != KvCacheStorage::BFloat16) {
+        throw std::invalid_argument(
+            "Mistral 5 Nano stores its cache under --kv-dtype fp8, the default, or bf16");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache || hybrid.route_bias ||
@@ -109,6 +111,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
                       mtp, draft_head, options.enable_vision,
+                      options.enable_vision && options.vision_residency == VisionResidency::Overlay,
                       options.embedding_residency == EmbeddingResidency::Host, device,
                       &options.startup_observer, std::move(owners));
     device.synchronize();
@@ -144,6 +147,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
     run.max_context   = options.max_context;
+    run.fp8_cache     = options.kv_cache == KvCacheStorage::Fp8E4M3Row256;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;

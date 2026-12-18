@@ -33,9 +33,9 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer,
-                            ExpertOwners owners) {
+                            bool mtp, bool draft_head, bool vision, bool stream_vision,
+                            bool host_embedding, DeviceContext& device,
+                            const StartupObserver* observer, ExpertOwners owners) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -84,7 +84,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         throw artifact::ArtifactError("Mistral 5 requires the full Tekken vocabulary");
     }
     front.public_token_count = vocab;
-    std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending;
+    std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::string component = "text/";
     // A Matrix takes BF16 words plain or in 12 bits each, a Weight the one format `type`.
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
@@ -115,6 +115,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             data = &slot;
         }
         if (where == artifact::Residency::Device) { pending.emplace_back(data, object); }
+        if (where == artifact::Residency::Pinned) { pinned.emplace_back(data, object); }
         return ref;
     };
     const auto table =
@@ -298,7 +299,11 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             throw artifact::ArtifactError("Expected the Mistral 5 Nano Pixtral encoder");
         }
         component = "vision/";
-        auto& v   = out.vision.emplace();
+        auto& v    = out.vision.emplace();
+        v.streamed = stream_vision;
+        // Streamed, a block's matrices go to the device as the tower reaches them.
+        const auto block_where =
+            stream_vision ? artifact::Residency::Pinned : artifact::Residency::Device;
         bind(v.patch, "vision_encoder/patch_conv/weight", {2048, 588});
         bind(v.pre, "vision_encoder/ln_pre/weight", {2048});
         bind(v.norm, "pre_mm_projector_norm/weight", {2048});
@@ -310,13 +315,13 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             const auto prefix = "vision_encoder/transformer/layers/" + std::to_string(i++) + "/";
             bind(b.attention_norm, prefix + "attention_norm/weight", {2048});
             bind(b.ffn_norm, prefix + "ffn_norm/weight", {2048});
-            bind(b.q, prefix + "attention/wq/weight", {2048, 2048});
-            bind(b.k, prefix + "attention/wk/weight", {2048, 2048});
-            bind(b.v, prefix + "attention/wv/weight", {2048, 2048});
-            bind(b.out, prefix + "attention/wo/weight", {2048, 2048});
-            bind(b.gate, prefix + "feed_forward/w1/weight", {6144, 2048});
-            bind(b.up, prefix + "feed_forward/w3/weight", {6144, 2048});
-            bind(b.down, prefix + "feed_forward/w2/weight", {2048, 6144});
+            bind(b.q, prefix + "attention/wq/weight", {2048, 2048}, QType::BF16, block_where);
+            bind(b.k, prefix + "attention/wk/weight", {2048, 2048}, QType::BF16, block_where);
+            bind(b.v, prefix + "attention/wv/weight", {2048, 2048}, QType::BF16, block_where);
+            bind(b.out, prefix + "attention/wo/weight", {2048, 2048}, QType::BF16, block_where);
+            bind(b.gate, prefix + "feed_forward/w1/weight", {6144, 2048}, QType::BF16, block_where);
+            bind(b.up, prefix + "feed_forward/w3/weight", {6144, 2048}, QType::BF16, block_where);
+            bind(b.down, prefix + "feed_forward/w2/weight", {2048, 6144}, QType::BF16, block_where);
         }
     }
     std::optional<artifact::ParameterReference> drafts;
@@ -328,6 +333,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
                                         nullptr, {.files_after_bytes = host_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
+    for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
