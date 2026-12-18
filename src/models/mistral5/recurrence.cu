@@ -17,7 +17,7 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kSpan = 64, kSegment = 64, kColumns = key + value, kStrip = 16;
+constexpr int kSpan = 64, kSegment = 64, kColumns = key + value, kStrip = 8;
 
 // The raw rows before each segment of [history | x], and the last three of it: what a segment's
 // first tokens convolve with, taken before the segments overwrite x.
