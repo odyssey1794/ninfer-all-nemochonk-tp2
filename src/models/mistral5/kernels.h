@@ -36,6 +36,14 @@ inline constexpr int product_weights = 4 << 20, product_input = 8 << 20, product
                      product_space = product_weights + product_input + product_output;
 void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, float* space, cublasHandle_t blas, cudaStream_t stream);
+// The wide BF16 product on Volta/Turing (sm70::bf16_product): the FP16 cuBLAS tensor-core GEMM
+// with FP32 accumulation and the saturated activations added back, rows in bands that fit
+// `scratch` (linear_fp16_scratch_bytes). For a BF16 result each band's FP32 plane lives in
+// `out_plane` (out_plane_values floats) and rounds into `y`.
+std::size_t linear_fp16_scratch_bytes(int rows, int cols, int n);
+void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, void* scratch, std::size_t scratch_bytes, float* out_plane,
+                 int out_plane_values, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.

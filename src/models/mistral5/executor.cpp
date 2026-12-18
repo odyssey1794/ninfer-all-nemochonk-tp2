@@ -13,6 +13,7 @@
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -76,6 +77,7 @@ struct Executor::Impl {
     Blas blas;
     std::vector<Sequence> sequences;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
+    DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
@@ -192,6 +194,13 @@ struct Executor::Impl {
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
+        if (!tensor_cores && ops::detail::sm70::takes_bf16_product()) {
+            const int chunk = options.prefill_chunk;
+            reserve(sm70_product,
+                    std::max(kernels::linear_fp16_scratch_bytes(12288, hidden, chunk),
+                             kernels::linear_fp16_scratch_bytes(hidden, 12288, chunk)) +
+                        1024);
+        }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
@@ -468,6 +477,17 @@ struct Executor::Impl {
     void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
                      bool fp32) {
         if (!tensor_cores) {
+            if (ops::detail::sm70::takes_bf16_product() && sm70_product.p != nullptr &&
+                cols > 0 && cols % 8 == 0 && hidden % 8 == 0 && stride % 8 == 0 && rows > 0) {
+                // Volta/Turing: the FP16 tensor-core product (cuBLAS on FP16 operands, FP32
+                // accumulate) with the saturated activations added back.
+                kernels::linear_fp16(
+                    w, x, out, stride, rows, cols, n, fp32, sm70_product.p, sm70_product.bytes,
+                    static_cast<float*>(products32.p) + kernels::product_weights +
+                        kernels::product_input,
+                    kernels::product_output, stream);
+                return;
+            }
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
             return;

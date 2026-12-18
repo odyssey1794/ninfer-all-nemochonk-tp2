@@ -1,6 +1,7 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -442,6 +443,39 @@ void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStre
 void write(float* streams, const Connection& c, const B* update, const B* extra, int n,
            cudaStream_t stream) {
     write_kernel<<<dim3(n, 3), 256, 0, stream>>>(streams, c.write, c.retention, update, extra);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t linear_fp16_scratch_bytes(int rows, int cols, int n) {
+    return ops::detail::sm70::bf16_product_bytes(rows, cols, n);
+}
+
+void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, void* scratch, std::size_t scratch_bytes, float* out_plane,
+                 int out_plane_values, cudaStream_t stream) {
+    auto* const bytes = static_cast<std::byte*>(scratch);
+    const std::size_t act = ops::detail::sm70::activation_bytes(cols, n);
+    if (scratch_bytes <= act) { throw std::logic_error("Mistral 5 Nano: fp16 product scratch"); }
+    int band = int((scratch_bytes - act) / (std::size_t(cols) * 2 + 4));
+    band     = std::min(std::max(band, 1), rows);
+    const auto fits = [&](int b) {
+        return ops::detail::sm70::bf16_product_bytes(b, cols, n) <= scratch_bytes &&
+               (fp32 || std::int64_t(b) * n <= out_plane_values);
+    };
+    while (band > 1 && !fits(band)) { band = band * 3 / 4; }
+    for (int first = 0; first < rows; first += band) {
+        const int count = std::min(band, rows - first);
+        const B* wband  = static_cast<const B*>(weights) + std::int64_t(first) * cols;
+        if (fp32) {
+            ops::detail::sm70::bf16_product(wband, count, cols, x, n,
+                                            static_cast<float*>(y) + first, stride, bytes, stream);
+        } else {
+            ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
+                                            stream);
+            round_kernel<<<dim3((count + 255) / 256, n), 256, 0, stream>>>(
+                out_plane, static_cast<B*>(y) + first, count, stride);
+        }
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
