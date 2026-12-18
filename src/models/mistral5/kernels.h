@@ -43,7 +43,7 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 std::size_t linear_fp16_scratch_bytes(int rows, int cols, int n);
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* scratch, std::size_t scratch_bytes, float* out_plane,
-                 int out_plane_values, cudaStream_t stream);
+                 int out_plane_values, cudaStream_t stream, bool reuse_x = false);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.

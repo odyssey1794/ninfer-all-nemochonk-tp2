@@ -99,6 +99,12 @@ void gemm(const __half* w, std::int32_t rows, std::int32_t k, const __half* x, s
 // what the conversion's saturation took from x added back.
 [[nodiscard]] std::size_t bf16_product_bytes(std::int32_t rows, std::int32_t k,
                                              std::int32_t tokens);
+// `convert_x` false keeps the activation plane `scratch` already holds from an earlier call with
+// the same x, k and tokens (the saturation flags come with it): bands of one product and the
+// projections of one input both share that plane instead of converting it again.
+void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                  std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                  cudaStream_t stream, bool convert_x);
 void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
                   std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
                   cudaStream_t stream);

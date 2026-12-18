@@ -492,27 +492,34 @@ struct Executor::Impl {
         return base + decoded.back().second;
     }
 
-    void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
-                bool fp32 = false) {
+    // Returns whether the FP16 activation plane of the wide Volta/Turing product now holds `x`
+    // (the sm70 scratch), so the next projection of the same input can pass reuse_x.
+    bool linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
+                bool fp32 = false, bool reuse_x = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
-            return;
+            return false;
         }
         const int band = &w == &model.head ? kHeadRows : rows;
+        bool prepared  = reuse_x;
+        bool used      = false;
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
             if (w.coded) { weights = words_of(w, first, count, cols); }
-            wide_linear(weights, x,
-                        static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
-                        rows, count, cols, n, fp32);
+            used |= wide_linear(
+                weights, x,
+                static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)), rows,
+                count, cols, n, fp32, prepared);
+            prepared = used;
         }
+        return used;
     }
 
     // Token t's `rows` products start at value t * stride of `out`.
-    void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
-                     bool fp32) {
+    bool wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
+                     bool fp32, bool reuse_x = false) {
         if (!tensor_cores) {
             if (ops::detail::sm70::takes_bf16_product() && sm70_product.p != nullptr &&
                 cols > 0 && cols % 8 == 0 && hidden % 8 == 0 && stride % 8 == 0 && rows > 0) {
@@ -522,18 +529,19 @@ struct Executor::Impl {
                     w, x, out, stride, rows, cols, n, fp32, sm70_product.p, sm70_product.bytes,
                     static_cast<float*>(products32.p) + kernels::product_weights +
                         kernels::product_input,
-                    kernels::product_output, stream);
-                return;
+                    kernels::product_output, stream, reuse_x);
+                return true;
             }
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
-            return;
+            return false;
         }
         const float alpha = 1.f, beta = 0.f;
         check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
                                 CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
                                 fp32 ? CUDA_R_32F : CUDA_R_16BF, stride, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT));
+        return false;
     }
 
     // Several matrices over one input: in one launch for a few tokens.
@@ -542,7 +550,10 @@ struct Executor::Impl {
             kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
             return;
         }
-        for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
+        bool prepared = false;
+        for (const auto& p : parts) {
+            prepared = linear(p.weights, x, p.out, p.rows, cols, n, p.fp32, prepared);
+        }
     }
 
     void vision_attention(B* q, B* k, B* v, B* out, int n) {

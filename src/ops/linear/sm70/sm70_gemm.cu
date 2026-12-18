@@ -189,11 +189,11 @@ std::size_t bf16_product_bytes(std::int32_t rows, std::int32_t k, std::int32_t t
 
 void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
                   std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, bool convert_x) {
     auto* const x16 = static_cast<__half*>(scratch);
     auto* const w16 =
         reinterpret_cast<__half*>(static_cast<std::byte*>(scratch) + activation_bytes(k, tokens));
-    convert_activation(x, k, tokens, x16, stream);
+    if (convert_x) { convert_activation(x, k, tokens, x16, stream); }
     convert_activation(w, k, rows, w16, stream);
     gemm(w16, rows, k, x16, tokens, out, ldc, stream);
     constexpr std::int32_t kThreads = 256;
@@ -201,6 +201,11 @@ void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, con
                            stream>>>(w16, Saturation{x, beyond_columns(x16, k, tokens), k}, rows,
                                      tokens, out, ldc);
     CUDA_CHECK(cudaGetLastError());
+}
+void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                  std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                  cudaStream_t stream) {
+    bf16_product(w, rows, k, x, tokens, out, ldc, scratch, stream, true);
 }
 
 } // namespace ninfer::ops::detail::sm70

@@ -532,7 +532,7 @@ std::size_t linear_fp16_scratch_bytes(int rows, int cols, int n) {
 
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* scratch, std::size_t scratch_bytes, float* out_plane,
-                 int out_plane_values, cudaStream_t stream) {
+                 int out_plane_values, cudaStream_t stream, bool reuse_x) {
     auto* const bytes = static_cast<std::byte*>(scratch);
     const std::size_t act = ops::detail::sm70::activation_bytes(cols, n);
     if (scratch_bytes <= act) { throw std::logic_error("Mistral 5 Nano: fp16 product scratch"); }
@@ -546,12 +546,16 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
     for (int first = 0; first < rows; first += band) {
         const int count = std::min(band, rows - first);
         const B* wband  = static_cast<const B*>(weights) + std::int64_t(first) * cols;
+        // The FP16 activation plane at the head of `scratch` serves every band and, when the
+        // caller says so, every projection of the same input.
+        const bool convert_x = !(reuse_x || first > 0);
         if (fp32) {
             ops::detail::sm70::bf16_product(wband, count, cols, x, n,
-                                            static_cast<float*>(y) + first, stride, bytes, stream);
+                                            static_cast<float*>(y) + first, stride, bytes, stream,
+                                            convert_x);
         } else {
             ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
-                                            stream);
+                                            stream, convert_x);
             round_kernel<<<dim3((count + 255) / 256, n), 256, 0, stream>>>(
                 out_plane, static_cast<B*>(y) + first, count, stride);
         }
