@@ -12,21 +12,21 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kRows = 32, kWarpRows = 4, kChunk = 256; // a block's rows, a warp's, a load's columns
+constexpr int kWarps = 8, kChunk = 256; // a block's warps, a load's columns
 
 struct Parts {
     Projection at[projection_parts];
     int count = 0;
 };
 
-// Eight columns of four rows, as BF16 words or in their 12-bit form
+// Eight columns of WR rows (a warp's), as BF16 words or in their 12-bit form
 // (ops/hyper_connection/coded_bf16.cuh).
-template <bool Coded>
+template <bool Coded, int WR>
 struct Columns;
 
-template <>
-struct Columns<false> {
-    uint4 w[kWarpRows];
+template <int WR>
+struct Columns<false, WR> {
+    uint4 w[WR];
 
     __device__ __forceinline__ void load(const unsigned char* at, int r, int cols, int c,
                                          int lane) {
@@ -37,11 +37,11 @@ struct Columns<false> {
     __device__ __forceinline__ uint4 words(int r, int) const { return w[r]; }
 };
 
-template <>
-struct Columns<true> {
-    uint2 low[kWarpRows];
-    unsigned codes[kWarpRows];
-    uint4 tail[kWarpRows];
+template <int WR>
+struct Columns<true, WR> {
+    uint2 low[WR];
+    unsigned codes[WR];
+    uint4 tail[WR];
 
     __device__ __forceinline__ void load(const unsigned char* at, int r, int cols, int c,
                                          int lane) {
@@ -67,9 +67,9 @@ struct Columns<true> {
     }
 };
 
-// Warp w of a block holds four rows, each as 32 partial FP32 sums; lane l multiplies columns
+// Warp w of a block holds WR rows, each as 32 partial FP32 sums; lane l multiplies columns
 // 8 l .. 8 l + 7 of every 256, the next 256 already on their way.
-template <int N, bool Coded>
+template <int N, int WR, bool Coded>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
@@ -79,14 +79,14 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     const auto* v = reinterpret_cast<const uint4*>(x) + lane;
 
     struct Chunk {
-        Columns<Coded> w;
+        Columns<Coded, WR> w;
         uint4 x[N];
     };
 
     const auto load = [&](Chunk& z, int c) {
         if (c >= chunks) { return; }
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
+        for (int r = 0; r < WR; ++r) {
             if (first + r < part.rows) { z.w.load(w, r, cols, c, lane); }
         }
 #pragma unroll
@@ -94,12 +94,12 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
             if (t < n) { z.x[t] = v[t * (cols / 8) + 32 * c]; }
         }
     };
-    float sum[kWarpRows][N] = {};
+    float sum[WR][N] = {};
     Chunk even{}, odd{};
     const auto add = [&](const Chunk& z, int c) {
         if (c >= chunks) { return; }
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) {
+        for (int r = 0; r < WR; ++r) {
             const uint4 words = z.w.words(r, lane);
             const float2 a = pair_of(words.x), b = pair_of(words.y), d = pair_of(words.z),
                          e = pair_of(words.w);
@@ -127,7 +127,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
         add(now, c + 1);
     }
 #pragma unroll
-    for (int r = 0; r < kWarpRows; ++r) {
+    for (int r = 0; r < WR; ++r) {
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const float z = warp_sum(sum[r][t]);
@@ -142,20 +142,21 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-// Block b: 32 rows of one matrix.
-template <int N>
+// Block b: kWarps * WR rows of one matrix.
+template <int N, int WR>
 __global__ void __launch_bounds__(256)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
+    constexpr int rows = kWarps * WR;
     int tile = blockIdx.x, which = 0;
-    while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
-        tile -= (parts.at[which++].rows + kRows - 1) / kRows;
+    while (tile >= (parts.at[which].rows + rows - 1) / rows) {
+        tile -= (parts.at[which++].rows + rows - 1) / rows;
     }
     const Projection& part = parts.at[which];
-    const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
+    const int first        = tile * rows + (threadIdx.x >> 5) * WR;
     if (part.weights.coded) {
-        project_rows<N, true>(part, first, x, cols, n);
+        project_rows<N, WR, true>(part, first, x, cols, n);
     } else {
-        project_rows<N, false>(part, first, x, cols, n);
+        project_rows<N, WR, false>(part, first, x, cols, n);
     }
 }
 
@@ -167,21 +168,38 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     }
     Parts parts;
     parts.count = count;
-    int blocks  = 0;
     bool coded  = false;
     for (int i = 0; i < count; ++i) {
         parts.at[i] = list[i];
-        blocks += (list[i].rows + kRows - 1) / kRows;
         coded |= list[i].weights.coded;
     }
+    // A launch of fewer blocks than the card holds in a few waves leaves its rows' bandwidth on
+    // the table: smaller blocks (fewer rows a warp) split the same rows over more of them.
+    const auto blocks_with = [&](int rows) {
+        int total = 0;
+        for (int i = 0; i < count; ++i) { total += (list[i].rows + rows - 1) / rows; }
+        return total;
+    };
+    const int tiles32 = blocks_with(kWarps * 4), tiles16 = blocks_with(kWarps * 2),
+              tiles8  = blocks_with(kWarps);
+    const int narrow = tiles32 >= 160 ? 4 : tiles16 >= 160 ? 2 : 1;
+    const auto launch = [&]<int N>() {
+        if (narrow == 4) {
+            project_kernel<N, 4><<<tiles32, 256, 0, stream>>>(parts, x, cols, n);
+        } else if (narrow == 2) {
+            project_kernel<N, 2><<<tiles16, 256, 0, stream>>>(parts, x, cols, n);
+        } else {
+            project_kernel<N, 1><<<tiles8, 256, 0, stream>>>(parts, x, cols, n);
+        }
+    };
     if (n == 1) {
-        project_kernel<1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch.template operator()<1>();
     } else if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
-        project_kernel<2><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch.template operator()<2>();
     } else if (n <= 4) {
-        project_kernel<4><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch.template operator()<4>();
     } else {
-        project_kernel<8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        launch.template operator()<8>();
     }
     CUDA_CHECK(cudaGetLastError());
 }
