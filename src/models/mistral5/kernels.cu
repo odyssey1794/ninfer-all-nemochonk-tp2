@@ -333,6 +333,44 @@ __global__ void store_kernel(Attention a, B* cache, const int* position, int shi
         __float2bfloat16_rn(part == 4 || a.fp8_kv ? round_fp8(x) : x);
 }
 
+// One share of a token's keys for one (token, head): the piece's largest score, its weight sum
+// and its weighted values (merge_attention combines the pieces). Same arithmetic as
+// attention_kernel, over the keys p = piece, piece + pieces, ...
+__global__ void attention_split_kernel(Attention a, const B* cache, const int* position,
+                                       float* parts, int pieces) {
+    __shared__ float score[index_top];
+    const int row = blockIdx.x, t = row / 16, head = row % 16, tid = threadIdx.x, lane = tid & 31;
+    const int end = *position + t + 1, count = min(end, index_top), piece = blockIdx.y;
+    const int* top = a.top + t * index_top;
+    float q[8];
+    for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
+    float high = -FLT_MAX;
+    for (int p = piece + pieces * (tid / 32); p < count; p += 8 * pieces) {
+        const B* k = cache + (end > index_top ? top[p] : p) * cache_width;
+        float dot  = 0;
+        for (int j = 0; j < 8; ++j) { dot += q[j] * get(k, j * 32 + lane); }
+        const float z = warp_sum(dot) * (1.f / 16.f);
+        if (!lane) { score[p] = z; }
+        high = fmaxf(high, z);
+    }
+    high = reduce<true>(high);
+    float sum = 0;
+    for (int p = piece + pieces * tid; p < count; p += pieces * 256) {
+        const float w = expf(score[p] - high);
+        score[p]     = w;
+        sum += w;
+    }
+    sum = reduce(sum);
+    float out = 0;
+    for (int p = piece; p < count; p += pieces) {
+        const int pos = end > index_top ? top[p] : p;
+        out += score[p] * get(cache, pos * cache_width + 256 + tid);
+    }
+    float* part = parts + (std::int64_t(t) * pieces + piece) * 16 * 258 + head * 258;
+    part[tid] = out;
+    if (tid == 0) { part[256] = high, part[257] = sum; }
+}
+
 __global__ void attention_kernel(Attention a, const B* cache, const int* position) {
     __shared__ float score[index_top];
     int row = blockIdx.x, t = row / 16, tid = threadIdx.x;
@@ -592,7 +630,15 @@ void attend(Attention a, B* cache, const int* position, int limit, int rows, flo
     store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
-        attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
+        int pieces = 1;
+        while (pieces < 8 && n * 16 * pieces < 320) { pieces *= 2; }
+        if (pieces == 1) {
+            attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
+        } else {
+            attention_split_kernel<<<dim3(n * 16, pieces), 256, 0, stream>>>(a, cache, position, parts,
+                                                                          pieces);
+            merge_attention(a, parts, pieces, n, stream);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -111,6 +111,13 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
 void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
 
+// The pieces of a Volta/Pascal SIMT attention call of one (token, head) merged into its output.
+// `parts` holds [token][piece][head] rows of 256 values, then the piece's largest score and weight
+// sum (attention.cu merge_kernel's layout).
+void merge_attention(Attention a, const float* parts, int pieces, int n, cudaStream_t stream);
+// Tokens up to which the SIMT attention splits a token's keys over several blocks.
+inline constexpr int split_attention_tokens = 19;
+
 // The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
 // workspace for calls of n tokens holds (attention.cu).
 inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; }

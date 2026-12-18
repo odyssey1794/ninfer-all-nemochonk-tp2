@@ -79,6 +79,7 @@ struct Executor::Impl {
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
     DeviceBuffer draft_head, draft_act; // Q5_0 draft copy of the logits head (no proposal head)
+    DeviceBuffer attention_split; // merge parts of a split SIMT attention call of a few tokens
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
@@ -203,6 +204,7 @@ struct Executor::Impl {
                              kernels::linear_fp16_scratch_bytes(hidden, 12288, chunk)) +
                         1024);
         }
+        reserve(attention_split, std::size_t(2) << 20);
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
@@ -711,9 +713,12 @@ struct Executor::Impl {
         a.scores = static_cast<unsigned*>(scores.p);
         a.top    = static_cast<int*>(top.p);
         tmp += 4096 * n;
-        // The partial results of a few tokens; a wide call leaves none.
+        // The partial results of a few tokens; a wide call leaves none. A few tokens' split
+        // Volta/Pascal attention parts get a buffer of their own sized for every piece count.
         auto* results =
-            reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
+            n <= kernels::split_attention_tokens
+                ? static_cast<float*>(attention_split.p)
+                : reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
         each([&](const Part& part, int row, int m, const int* at) {
             kernels::Attention rows = a;
             rows.q += row * 4096, rows.k += row * 256, rows.v += row * 256, rows.out += row * 4096;

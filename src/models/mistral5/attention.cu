@@ -523,6 +523,11 @@ void select(Attention a, const int* position, int first, int keys_end, int strid
 
 } // namespace
 
+void merge_attention(Attention a, const float* parts, int pieces, int n, cudaStream_t stream) {
+    merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 int index_rows(int context, int n) {
     constexpr std::int64_t kBytes = std::int64_t(264) << 20;
     const std::int64_t fit = kBytes / (index_stride(context) * std::int64_t(sizeof(unsigned)));
