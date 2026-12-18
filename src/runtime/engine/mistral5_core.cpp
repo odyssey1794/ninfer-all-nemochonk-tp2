@@ -160,7 +160,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
-    const auto ceiling = std::min({2048U, options.prefill_chunk ? options.prefill_chunk : 2048U,
+    const auto ceiling = std::min({4096U, options.prefill_chunk ? options.prefill_chunk : 2048U,
                                    std::max(256U, options.max_context)});
     for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
         run.prefill_chunk = chunk;
