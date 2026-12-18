@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -332,6 +333,32 @@ __global__ void __launch_bounds__(128)
     if (!quarter) { y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? relu2(sum) : sum); }
 }
 
+// Volta's tensor-core route for the MXFP4 experts (ops::gguf::moe_matrix_product, sm_70): the
+// products of at most kSm70Tokens tokens (its pairs) per call, so the FP32 planes and FP16
+// activation planes stay within `expert_workspace_bytes`'s extra room.
+constexpr int kSm70Tokens = 512;
+
+std::size_t sm70_product_bytes(int tokens) {
+    const std::size_t pairs = std::size_t(tokens) * selected;
+    return ops::gguf::moe_matrix_activation_bytes(latent, int(pairs)) +
+           pairs * width * sizeof(float) + ops::gguf::moe_matrix_activation_bytes(width, int(pairs)) +
+           pairs * latent * sizeof(float);
+}
+
+// The FP32 up products through the experts' activation into the BF16 intermediate rows, and the
+// FP32 down products rounded to the BF16 rows `combine` reads.
+__global__ void sm70_activate_kernel(const float* __restrict__ from, B* __restrict__ to,
+                                     std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) { to[i] = __float2bfloat16_rn(relu2(from[i])); }
+}
+
+__global__ void sm70_round_kernel(const float* __restrict__ from, B* __restrict__ to,
+                                  std::int64_t count) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) { to[i] = __float2bfloat16_rn(from[i]); }
+}
+
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
                             const int* cpu) {
@@ -360,7 +387,77 @@ void narrow_experts(const Layer& l, const void* const* table, const int* ids, co
 }
 
 std::size_t expert_workspace_bytes(int n) {
-    return ops::gguf::moe_routing_bytes(experts, n * selected);
+    std::size_t bytes = ops::gguf::moe_routing_bytes(experts, n * selected);
+    if (ops::current_device_tier() == ops::DeviceTier::Volta) {
+        bytes += sm70_product_bytes(kSm70Tokens) + 4 * std::size_t(experts) * sizeof(const void*) + 256;
+    }
+    return bytes;
+}
+
+// Volta: the FP16 tensor-core products over the same MXFP4 blocks, the pairs grouped by expert
+// for each chunk of kSm70Tokens tokens.
+void volta_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
+                   B* intermediate, B* products, void* workspace, int n, cudaStream_t stream) {
+    auto* const extra = reinterpret_cast<std::byte*>(
+        (reinterpret_cast<std::uintptr_t>(workspace) +
+         ops::gguf::moe_routing_bytes(experts, n * selected) + 255) /
+        256 * 256);
+    auto* const table_slot = reinterpret_cast<const void**>(extra);
+    const void* const* tables = table;
+    std::vector<const void*> pointers;
+    if (tables == nullptr) {
+        // The banks' layout: expert e's rows of w1 (width rows of latent) then of w2 (latent rows
+        // of width), packed as 17-byte MXFP4 blocks.
+        pointers.assign(4 * std::size_t(experts), nullptr);
+        const auto* w1 = static_cast<const std::byte*>(l.w1);
+        const auto* w2 = static_cast<const std::byte*>(l.w2);
+        for (int e = 0; e < experts; ++e) {
+            pointers[e] = w1 + std::int64_t(e) * width * (latent / 32 * 17);
+            pointers[3 * std::size_t(experts) + e] =
+                w2 + std::int64_t(e) * latent * (width / 32 * 17);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(table_slot, pointers.data(), pointers.size() * sizeof(void*),
+                                   cudaMemcpyHostToDevice, stream));
+        tables = table_slot;
+    }
+    auto* const plane1 = reinterpret_cast<std::byte*>(table_slot + 4 * std::size_t(experts) + 32);
+    const std::size_t max_pairs = std::size_t(kSm70Tokens) * selected;
+    const std::size_t act1 = ops::gguf::moe_matrix_activation_bytes(latent, int(max_pairs));
+    const std::size_t act2 = ops::gguf::moe_matrix_activation_bytes(width, int(max_pairs));
+    auto* const act_in = plane1;
+    auto* const up_out = reinterpret_cast<float*>(plane1 + act1);
+    auto* const middle = plane1 + act1 + max_pairs * width * sizeof(float);
+    auto* const down_out =
+        reinterpret_cast<float*>(plane1 + act1 + max_pairs * width * sizeof(float) + act2);
+    const ops::gguf::MoeTable w1{static_cast<const void* const*>(tables),
+                                 std::int64_t(latent / 32 * kBlock), width, latent, true, false};
+    const ops::gguf::MoeTable w2{static_cast<const void* const*>(tables) + 3 * std::size_t(experts),
+                                 std::int64_t(width / 32 * kBlock), latent, width, true, false};
+    const auto plan1 = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, latent, false);
+    const auto plan2 = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, width, false);
+    for (int t0 = 0; t0 < n; t0 += kSm70Tokens) {
+        const int m     = std::min(kSm70Tokens, n - t0);
+        const int pairs = m * selected;
+        const int* chunk_ids = ids + std::int64_t(t0) * selected;
+        const auto r = ops::gguf::moe_sort_routes(chunk_ids, pairs, experts, workspace, stream);
+        const int active = std::max(1, std::min(pairs, experts));
+        auto* const inter    = intermediate + std::int64_t(t0) * selected * width;
+        auto* const out_rows = products + std::int64_t(t0) * selected * latent;
+        const auto* const x = input + std::int64_t(t0) * latent;
+        ops::gguf::quantize_moe_matrix_activation(plan1, x, r, pairs, selected, act_in, stream);
+        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w1, r, active, pairs, true, act_in,
+                                      up_out, stream);
+        const std::int64_t up_count = std::int64_t(pairs) * width;
+        sm70_activate_kernel<<<unsigned((up_count + 255) / 256), 256, 0, stream>>>(up_out, inter,
+                                                                                   up_count);
+        ops::gguf::quantize_moe_matrix_activation(plan2, inter, r, pairs, 1, middle, stream);
+        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w2, r, active, pairs, true, middle,
+                                      down_out, stream);
+        const std::int64_t down_count = std::int64_t(pairs) * latent;
+        sm70_round_kernel<<<unsigned((down_count + 255) / 256), 256, 0, stream>>>(down_out, out_rows,
+                                                                                  down_count);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void grouped_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
@@ -375,6 +472,9 @@ void grouped_experts(const Layer& l, const void* const* table, const int* ids, c
         grouped_kernel<width, latent, false>
             <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                 l.w2, table, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
+    } else if (tier == ops::DeviceTier::Volta) {
+        volta_experts(l, table, ids, input, intermediate, products, workspace, n, stream);
+        return;
     } else {
         grouped_simt_kernel<latent, width, true><<<dim3(width / 8, slots), 128, 0, stream>>>(
             l.w1, table, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);

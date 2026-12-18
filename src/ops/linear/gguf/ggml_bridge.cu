@@ -1931,8 +1931,8 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(IQ4_NL);
             NINFER_GGUF_MOE_SM70_CASE(IQ4_XS);
             NINFER_GGUF_MOE_SM70_CASE(NVFP4);
+            NINFER_GGUF_MOE_SM70_CASE(MXFP4);
         case GgmlType::IQ1_M:
-        case GgmlType::MXFP4:
         case GgmlType::PTQ1_0:
             break;
         }
