@@ -144,5 +144,9 @@ inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, i
 }
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
+// A Q5_0 copy (ggml's 22-byte blocks: half d = max/15, three rounds a value d * (c - 16), low
+// nibbles value j, high nibbles value j + 16, and the fifth bit of value j in bit j of qh) of
+// BF16 rows [rows][cols].
+void quantize_q5_0(const B* from, void* blocks, int rows, int cols, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels

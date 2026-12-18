@@ -78,6 +78,7 @@ struct Executor::Impl {
     std::vector<Sequence> sequences;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
+    DeviceBuffer draft_head, draft_act; // Q5_0 draft copy of the logits head (no proposal head)
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
     // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
@@ -260,6 +261,17 @@ struct Executor::Impl {
             const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
+        }
+        // MTP draft steps read the logits head once each; without a proposal head in the artifact
+        // they use the whole head. On Volta a Q4_0 copy (0.43 GiB) drafts from a quarter of the
+        // bytes; the target's exact logits still verify every draft.
+        if (!tensor_cores && m.mtp && !m.mtp->head && !m.head.coded) {
+            // (This artifact's head is plain BF16 words.)
+            const std::int64_t blocks_per_row = hidden / 32;
+            draft_head = DeviceBuffer(std::size_t(vocab) * std::size_t(blocks_per_row) * 22);
+            draft_act  = DeviceBuffer(4096);
+            kernels::quantize_q5_0(static_cast<const B*>(m.head.data), draft_head.p, vocab, hidden,
+                                   stream);
         }
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
@@ -926,6 +938,15 @@ struct Executor::Impl {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
+        } else if (draft_head.p) {
+            // The Q5_0 copy of the head: the draft logits from about a third of the bytes.
+            ops::gguf::quantize_vector_activation(state, hidden, 1, nullptr, draft_act.p, stream);
+            ops::gguf::VectorOutput out{};
+            out.bf16          = static_cast<__nv_bfloat16*>(logits.p);
+            out.column_stride = vocab;
+            out.epilogue      = ops::gguf::Epilogue::Store;
+            ops::gguf::vector_product(ops::gguf::GgmlType::Q5_0, draft_head.p, hidden / 32 * 22, vocab,
+                                      hidden, draft_act.p, 1, out, stream);
         } else {
             linear(model.head, state, logits.p, vocab, hidden, 1);
         }

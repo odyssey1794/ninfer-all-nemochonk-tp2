@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::models::mistral5::kernels {
@@ -208,6 +209,45 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
     ops::detail::launch_coded_decode(
         kChunk, static_cast<const unsigned char*>(matrix.data) + matrix_bytes(matrix, first, cols),
         std::int64_t(rows) * cols, out, stream);
+}
+
+namespace {
+// One warp a 32-value block of a Q5_0 row: d = max / 15 (code 31 is +15 d, code 0 is -16 d).
+__global__ void quantize_q5_0_kernel(const B* __restrict__ from, std::uint8_t* __restrict__ to,
+                                     int blocks_per_row) {
+    const int block = blockIdx.x, lane = threadIdx.x;
+    const int row = block / blocks_per_row, b = block % blocks_per_row;
+    const float v = __bfloat162float(from[std::int64_t(row) * blocks_per_row * 32 + b * 32 + lane]);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int i = 16; i; i >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, i)); }
+    const float d   = amax / 15.0f;
+    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+    const int q     = d > 0.0f ? max(0, min(31, __float2int_rn(v * inv) + 16)) : 16;
+    const unsigned qh = __ballot_sync(0xffffffffu, ((q >> 4) & 1) != 0);
+    const int hi = __shfl_xor_sync(0xffffffffu, q, 16);
+    if (lane >= 16) { return; }
+    std::uint8_t* block_bytes = to + std::int64_t(block) * 22;
+    if (lane == 0) {
+        const __half h = __float2half(d);
+        unsigned short bits;
+        std::memcpy(&bits, &h, sizeof(bits));
+        block_bytes[0] = static_cast<std::uint8_t>(bits & 0xFFu);
+        block_bytes[1] = static_cast<std::uint8_t>(bits >> 8);
+        for (int i = 0; i < 4; ++i) {
+            block_bytes[2 + i] = static_cast<std::uint8_t>((qh >> (8 * i)) & 0xFFu);
+        }
+    }
+    block_bytes[6 + lane] = static_cast<std::uint8_t>((q & 0xFu) | ((hi & 0xFu) << 4));
+}
+} // namespace
+
+void quantize_q5_0(const B* from, void* blocks, int rows, int cols, cudaStream_t stream) {
+    if (cols % 32) { throw std::logic_error("Mistral 5 Q5_0 head: columns not whole blocks"); }
+    const int blocks_per_row = cols / 32;
+    quantize_q5_0_kernel<<<unsigned(std::int64_t(rows) * blocks_per_row), 32, 0, stream>>>(
+        from, static_cast<std::uint8_t*>(blocks), blocks_per_row);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::models::mistral5::kernels
