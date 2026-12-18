@@ -119,6 +119,34 @@ __global__ void round_kernel(const float* from, B* to, int tile, int rows) {
     to[t * rows + i]     = __float2bfloat16_rn(from[t * tile + i]);
 }
 
+// The half plane of a wide product rounded into BF16 rows (eight values a thread when both the
+// band and the row stride are multiples of eight and the target is 16-byte aligned).
+__global__ void round_half_kernel(const __half* __restrict__ from, B* __restrict__ to, int tile,
+                                  int rows) {
+    const int v = blockIdx.x * 256 + threadIdx.x, vecs = tile / 8;
+    if (v >= vecs) { return; }
+    const std::int64_t t = blockIdx.y;
+    const uint4 raw =
+        *reinterpret_cast<const uint4*>(from + std::int64_t(t) * tile + 8 * std::int64_t(v));
+    uint4 out;
+    auto* o            = reinterpret_cast<__nv_bfloat162*>(&out);
+    const auto* h      = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(h[i]);
+        o[i]           = __floats2bfloat162_rn(f.x, f.y);
+    }
+    *reinterpret_cast<uint4*>(to + t * rows + 8 * std::int64_t(v)) = out;
+}
+
+__global__ void round_half_scalar_kernel(const __half* __restrict__ from, B* __restrict__ to,
+                                         int tile, int rows) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= tile) { return; }
+    const std::int64_t t = blockIdx.y;
+    to[t * rows + i] = __float2bfloat16_rn(__half2float(from[t * tile + i]));
+}
+
 __global__ void activate_kernel(B* x, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) { x[i] = __float2bfloat16_rn(relu2(get(x, i))); }
@@ -537,13 +565,23 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
     auto* const bytes = static_cast<std::byte*>(scratch);
     const std::size_t act = ops::detail::sm70::activation_bytes(cols, n);
     if (scratch_bytes <= act) { throw std::logic_error("Mistral 5 Nano: fp16 product scratch"); }
-    int band = int((scratch_bytes - act) / (std::size_t(cols) * 2 + 4));
-    band     = std::min(std::max(band, 1), rows);
-    const auto fits = [&](int b) {
-        return ops::detail::sm70::bf16_product_bytes(b, cols, n) <= scratch_bytes &&
-               (fp32 || std::int64_t(b) * n <= out_plane_values);
-    };
-    while (band > 1 && !fits(band)) { band = band * 3 / 4; }
+    int band;
+    if (f16_weights) {
+        // The weights are already FP16: scratch holds only the activation plane; the output plane
+        // (FP32, or FP16 of twice the values) is the band's limit.
+        const std::int64_t out_cap = std::int64_t(out_plane_values) * (fp32 ? 1 : 2);
+        band = rows;
+        while (band > 1 && !(fp32 || std::int64_t(band) * n <= out_cap)) { band = band * 3 / 4; }
+        band = std::max(8, band / 8 * 8);
+    } else {
+        band = int((scratch_bytes - act) / (std::size_t(cols) * 2 + 4));
+        band = std::min(std::max(band, 1), rows);
+        const auto fits = [&](int b) {
+            return ops::detail::sm70::bf16_product_bytes(b, cols, n) <= scratch_bytes &&
+                   (fp32 || std::int64_t(b) * n <= out_plane_values);
+        };
+        while (band > 1 && !fits(band)) { band = band * 3 / 4; }
+    }
     for (int first = 0; first < rows; first += band) {
         const int count = std::min(band, rows - first);
         const B* wband  = static_cast<const B*>(weights) + std::int64_t(first) * cols;
@@ -561,14 +599,22 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
                                                 static_cast<float*>(y) + first, stride, bytes,
                                                 stream, convert_x);
             }
-        } else {
-            if (f16_weights) {
-                ops::detail::sm70::f16_product(hband, count, cols, x, n, out_plane, count, bytes,
-                                               stream, convert_x);
-            } else {
-                ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
+        } else if (f16_weights) {
+            auto* const half_plane = reinterpret_cast<__half*>(out_plane);
+            ops::detail::sm70::f16_product_half(hband, count, cols, x, n, half_plane, count, bytes,
                                                 stream, convert_x);
+            B* const target = static_cast<B*>(y) + first;
+            if (count % 8 == 0 && stride % 8 == 0 &&
+                (reinterpret_cast<std::uintptr_t>(target) % 16) == 0) {
+                round_half_kernel<<<dim3((count / 8 + 255) / 256, n), 256, 0, stream>>>(
+                    half_plane, target, count, stride);
+            } else {
+                round_half_scalar_kernel<<<dim3((count + 255) / 256, n), 256, 0, stream>>>(
+                    half_plane, target, count, stride);
             }
+        } else {
+            ops::detail::sm70::bf16_product(wband, count, cols, x, n, out_plane, count, bytes,
+                                            stream, convert_x);
             round_kernel<<<dim3((count + 255) / 256, n), 256, 0, stream>>>(
                 out_plane, static_cast<B*>(y) + first, count, stride);
         }

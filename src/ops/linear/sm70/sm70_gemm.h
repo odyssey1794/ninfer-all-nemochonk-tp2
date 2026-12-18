@@ -113,5 +113,10 @@ void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, con
 void f16_product(const __half* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
                  std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
                  cudaStream_t stream, bool convert_x);
+// The same product with an FP16 result plane (cuBLAS's FP16 output): the caller rounds the plane
+// to BF16 (halves the plane's traffic).
+void f16_product_half(const __half* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                      std::int32_t tokens, __half* out, std::int64_t ldc, void* scratch,
+                      cudaStream_t stream, bool convert_x);
 
 } // namespace ninfer::ops::detail::sm70
