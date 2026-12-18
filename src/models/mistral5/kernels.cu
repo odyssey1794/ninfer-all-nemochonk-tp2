@@ -400,52 +400,63 @@ __global__ void attention_split_kernel(Attention a, const B* cache, const int* p
     if (tid == 0) { part[256] = high, part[257] = sum; }
 }
 
-// Block (token, head pair): two heads of one token, sharing every cache row they read (one
-// 16-byte load a lane covers a row's 256 values; both heads' dots use it). Blocks: n * 8.
-__global__ void attention_kernel(Attention a, const B* cache, const int* position) {
-    __shared__ float score[2][index_top];
-    const int bx = blockIdx.x, t = bx / 8, pair = bx % 8, tid = threadIdx.x, lane = tid & 31;
-    const int row = t * 16 + 2 * pair;
+// Block (token, head group): four heads of one token, sharing every cache row they read (one
+// 16-byte load a lane covers a row's 256 values; the four heads' dots and weighted sums use it).
+// Blocks: n * 4.
+__global__ void __launch_bounds__(256) attention_kernel(Attention a, const B* cache,
+                                                       const int* position) {
+    // Half precision keeps the four heads' score rows in 16 KiB, the two-head kernel's footprint.
+    __shared__ __half score[4][index_top];
+    const int bx = blockIdx.x, t = bx / 4, group = bx % 4, tid = threadIdx.x, lane = tid & 31;
+    const int row = t * 16 + 4 * group;
     const int end = *position + t + 1, count = min(end, index_top);
     const int* top = a.top + t * index_top;
     // Lane l holds columns 8 l .. 8 l + 7 of the 256: one 16-byte load a row and a key.
-    const uint4 qa = *reinterpret_cast<const uint4*>(a.q + row * 256 + 8 * lane);
-    const uint4 qb = *reinterpret_cast<const uint4*>(a.q + (row + 1) * 256 + 8 * lane);
-    const float2 a0 = pair_of(qa.x), a1 = pair_of(qa.y), a2 = pair_of(qa.z), a3 = pair_of(qa.w);
-    const float2 b0 = pair_of(qb.x), b1 = pair_of(qb.y), b2 = pair_of(qb.z), b3 = pair_of(qb.w);
-    float high0 = -FLT_MAX, high1 = -FLT_MAX;
+    float2 q0[4], q1[4], q2[4], q3[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const uint4 qh = *reinterpret_cast<const uint4*>(a.q + (row + h) * 256 + 8 * lane);
+        q0[h]         = pair_of(qh.x), q1[h] = pair_of(qh.y), q2[h] = pair_of(qh.z),
+        q3[h]         = pair_of(qh.w);
+    }
+    float high[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     for (int p = tid / 32; p < count; p += 8) {
         const int at = end > index_top ? top[p] : p;
         const uint4 kb = *reinterpret_cast<const uint4*>(
             cache + std::int64_t(at) * cache_width + 8 * lane);
         const float2 k0 = pair_of(kb.x), k1 = pair_of(kb.y), k2 = pair_of(kb.z),
                      k3 = pair_of(kb.w);
-        float dot0 = 0.f, dot1 = 0.f;
-        dot0 = fmaf(a0.x, k0.x, dot0), dot0 = fmaf(a0.y, k0.y, dot0);
-        dot0 = fmaf(a1.x, k1.x, dot0), dot0 = fmaf(a1.y, k1.y, dot0);
-        dot0 = fmaf(a2.x, k2.x, dot0), dot0 = fmaf(a2.y, k2.y, dot0);
-        dot0 = fmaf(a3.x, k3.x, dot0), dot0 = fmaf(a3.y, k3.y, dot0);
-        dot1 = fmaf(b0.x, k0.x, dot1), dot1 = fmaf(b0.y, k0.y, dot1);
-        dot1 = fmaf(b1.x, k1.x, dot1), dot1 = fmaf(b1.y, k1.y, dot1);
-        dot1 = fmaf(b2.x, k2.x, dot1), dot1 = fmaf(b2.y, k2.y, dot1);
-        dot1 = fmaf(b3.x, k3.x, dot1), dot1 = fmaf(b3.y, k3.y, dot1);
-        const float z0 = warp_sum(dot0) * (1.f / 16.f);
-        const float z1 = warp_sum(dot1) * (1.f / 16.f);
-        if (!lane) { score[0][p] = z0, score[1][p] = z1; }
-        high0 = fmaxf(high0, z0), high1 = fmaxf(high1, z1);
+        float dot[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float d = 0.f;
+            d       = fmaf(q0[h].x, k0.x, d), d = fmaf(q0[h].y, k0.y, d);
+            d       = fmaf(q1[h].x, k1.x, d), d = fmaf(q1[h].y, k1.y, d);
+            d       = fmaf(q2[h].x, k2.x, d), d = fmaf(q2[h].y, k2.y, d);
+            d       = fmaf(q3[h].x, k3.x, d), d = fmaf(q3[h].y, k3.y, d);
+            dot[h]  = d;
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float z = warp_sum(dot[h]) * (1.f / 16.f);
+            if (!lane) { score[h][p] = __float2half_rn(z); }
+            high[h] = fmaxf(high[h], z);
+        }
     }
-    high0          = reduce<true>(high0);
-    high1          = reduce<true>(high1);
-    float sum0     = 0.f, sum1 = 0.f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) { high[h] = reduce<true>(high[h]); }
+    float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
     for (int p = tid; p < count; p += 256) {
-        const float w0 = expf(score[0][p] - high0);
-        const float w1 = expf(score[1][p] - high1);
-        score[0][p]    = w0, score[1][p] = w1;
-        sum0 += w0, sum1 += w1;
+        const float w0 = expf(__half2float(score[0][p]) - high[0]);
+        const float w1 = expf(__half2float(score[1][p]) - high[1]);
+        const float w2 = expf(__half2float(score[2][p]) - high[2]);
+        const float w3 = expf(__half2float(score[3][p]) - high[3]);
+        score[0][p] = __float2half_rn(w0), score[1][p] = __float2half_rn(w1);
+        score[2][p] = __float2half_rn(w2), score[3][p] = __float2half_rn(w3);
+        sum0 += w0, sum1 += w1, sum2 += w2, sum3 += w3;
     }
-    sum0 = reduce(sum0);
-    sum1 = reduce(sum1);
-    float out0 = 0.f, out1 = 0.f;
+    sum0 = reduce(sum0), sum1 = reduce(sum1), sum2 = reduce(sum2), sum3 = reduce(sum3);
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
     // Four keys at a time: the loads issue together instead of one up the other's latency.
     int p = 0;
     for (; p + 4 <= count; p += 4) {
@@ -456,23 +467,25 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
         const float v1 = get(cache, s1 * cache_width + 256 + tid);
         const float v2 = get(cache, s2 * cache_width + 256 + tid);
         const float v3 = get(cache, s3 * cache_width + 256 + tid);
-        out0 = fmaf(score[0][p], v0, out0);
-        out0 = fmaf(score[0][p + 1], v1, out0);
-        out0 = fmaf(score[0][p + 2], v2, out0);
-        out0 = fmaf(score[0][p + 3], v3, out0);
-        out1 = fmaf(score[1][p], v0, out1);
-        out1 = fmaf(score[1][p + 1], v1, out1);
-        out1 = fmaf(score[1][p + 2], v2, out1);
-        out1 = fmaf(score[1][p + 3], v3, out1);
+        o0 = fmaf(__half2float(score[0][p]), v0, o0), o0 = fmaf(__half2float(score[0][p + 1]), v1, o0);
+        o0 = fmaf(__half2float(score[0][p + 2]), v2, o0), o0 = fmaf(__half2float(score[0][p + 3]), v3, o0);
+        o1 = fmaf(__half2float(score[1][p]), v0, o1), o1 = fmaf(__half2float(score[1][p + 1]), v1, o1);
+        o1 = fmaf(__half2float(score[1][p + 2]), v2, o1), o1 = fmaf(__half2float(score[1][p + 3]), v3, o1);
+        o2 = fmaf(__half2float(score[2][p]), v0, o2), o2 = fmaf(__half2float(score[2][p + 1]), v1, o2);
+        o2 = fmaf(__half2float(score[2][p + 2]), v2, o2), o2 = fmaf(__half2float(score[2][p + 3]), v3, o2);
+        o3 = fmaf(__half2float(score[3][p]), v0, o3), o3 = fmaf(__half2float(score[3][p + 1]), v1, o3);
+        o3 = fmaf(__half2float(score[3][p + 2]), v2, o3), o3 = fmaf(__half2float(score[3][p + 3]), v3, o3);
     }
     for (; p < count; ++p) {
         const int pos = end > index_top ? top[p] : p;
         const float v = get(cache, pos * cache_width + 256 + tid);
-        out0 = fmaf(score[0][p], v, out0);
-        out1 = fmaf(score[1][p], v, out1);
+        o0 = fmaf(__half2float(score[0][p]), v, o0), o1 = fmaf(__half2float(score[1][p]), v, o1);
+        o2 = fmaf(__half2float(score[2][p]), v, o2), o3 = fmaf(__half2float(score[3][p]), v, o3);
     }
-    a.out[row * 256 + tid]       = __float2bfloat16_rn(out0 / sum0);
-    a.out[(row + 1) * 256 + tid] = __float2bfloat16_rn(out1 / sum1);
+    a.out[row * 256 + tid]           = __float2bfloat16_rn(o0 / sum0);
+    a.out[(row + 1) * 256 + tid]     = __float2bfloat16_rn(o1 / sum1);
+    a.out[(row + 2) * 256 + tid]     = __float2bfloat16_rn(o2 / sum2);
+    a.out[(row + 3) * 256 + tid]     = __float2bfloat16_rn(o3 / sum3);
 }
 
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
@@ -778,7 +791,7 @@ void attend(Attention a, B* cache, const int* position, int limit, int rows, flo
         int pieces = 1;
         while (pieces < 64 && n * 16 * pieces < 2048) { pieces *= 2; }
         if (pieces == 1) {
-            attention_kernel<<<n * 8, 256, 0, stream>>>(a, cache, position);
+            attention_kernel<<<n * 4, 256, 0, stream>>>(a, cache, position);
         } else {
             attention_split_kernel<<<dim3(n * 16, pieces), 256, 0, stream>>>(a, cache, position, parts,
                                                                           pieces);
