@@ -218,7 +218,9 @@ struct Executor::Impl {
         // rounds its projections' tokens up to whole spans.
         reserve(scratch, n * (3 * hidden + latent + selected * (width + latent)) * sizeof(B) +
                              kernels::span_workspace_bytes(1));
-        reserve(routing, kernels::expert_workspace_bytes(int(n)));
+        if (!m.expert_parallel()) {
+            reserve(routing, kernels::expert_workspace_bytes(int(n)));
+        }
         if (m.vision) {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.

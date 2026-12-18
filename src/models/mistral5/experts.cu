@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(128)
 // Volta's tensor-core route for the MXFP4 experts (ops::gguf::moe_matrix_product, sm_70): the
 // products of at most kSm70Tokens tokens (its pairs) per call, so the FP32 planes and FP16
 // activation planes stay within `expert_workspace_bytes`'s extra room.
-constexpr int kSm70Tokens = 512;
+constexpr int kSm70Tokens = 2048;
 
 std::size_t sm70_product_bytes(int tokens) {
     const std::size_t pairs = std::size_t(tokens) * selected;
