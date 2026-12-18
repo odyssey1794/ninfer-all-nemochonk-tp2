@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer::models::mistral5::kernels {
@@ -368,6 +369,274 @@ __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, con
     to[i]       = from[i];
 }
 
+
+// ---- Volta: prepacked MXFP4 expert banks (mma.m8n8k4 fragment layout) --------------------------
+// Layout of one expert's matrix (rows N, columns K), same bytes as the GGUF blocks: first
+// [tile N/32][group K/16][lane 32] uint2 codes, then [tile][group/2][lane 32] E8M0 bytes. Lane l
+// of a tile holds 16 codes (in the k-order below) of row col(l) = ((l >> 2) & 3) * 8 + (l & 3) +
+// ((l & 16) ? 4 : 0); the byte is the scale of the 32-value block the group lies in. With the
+// k-order, pk_fp4x8()'s out[i] = (position i, position i + 4) is the adjacent-k half2 pair the MMA's
+// B fragment takes (from dnv2003/v100-skinny / the vLLM SM70 MoE prepack).
+__device__ constexpr unsigned char kPrepackKOrder[16] = {0, 2, 4, 6, 1, 3, 5, 7,
+                                                         8, 10, 12, 14, 9, 11, 13, 15};
+
+__global__ void prepack_mxfp4_kernel(const std::uint8_t* __restrict__ src,
+                                     std::uint8_t* __restrict__ dst, int rows, int k,
+                                     std::int64_t stride, int groups, int tiles) {
+    const int g = int(blockIdx.x), tile = int(blockIdx.y), e = int(blockIdx.z);
+    const int lane = int(threadIdx.x);
+    const int row  = tile * 32 + ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+    if (row >= rows) { return; }
+    const std::int64_t row_bytes = std::int64_t(k / 32) * 17;
+    const std::uint8_t* blk =
+        src + std::int64_t(e) * stride + row * row_bytes + std::int64_t(g >> 1) * 17;
+    const int shift = (g & 1) * 4;
+    unsigned lo = 0, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned a = (blk[1 + kPrepackKOrder[2 * j]] >> shift) & 0xFu;
+        const unsigned b = (blk[1 + kPrepackKOrder[2 * j + 1]] >> shift) & 0xFu;
+        lo |= (a | (b << 4)) << (8 * j);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned a = (blk[1 + kPrepackKOrder[8 + 2 * j]] >> shift) & 0xFu;
+        const unsigned b = (blk[1 + kPrepackKOrder[8 + 2 * j + 1]] >> shift) & 0xFu;
+        hi |= (a | (b << 4)) << (8 * j);
+    }
+    std::uint8_t* out = dst + std::int64_t(e) * stride;
+    reinterpret_cast<uint2*>(out)[(std::size_t(tile) * groups + g) * 32 + lane] =
+        make_uint2(lo, hi);
+    if ((g & 1) == 0) {
+        out[std::size_t(tiles) * groups * 32 * 8 +
+            (std::size_t(tile) * (groups / 2) + (g >> 1)) * 32 + lane] = blk[0];
+    }
+}
+
+// Eight E2M1 codes (a word's nibbles 0..7): out[i] = half2(code i, code i + 4) as the card's
+// 2^-14-biased binary16 value (exact), so out[i] * 2^14 is the code's value.
+__device__ __forceinline__ void pk_fp4x8(unsigned q, half2* out) {
+    const unsigned evens = ((q << 4) & 0x80808080u) | ((q << 1) & 0x0e0e0e0eu);
+    const unsigned odds  = (q & 0x80808080u) | ((q >> 3) & 0x0e0e0e0eu);
+    const unsigned w[4]  = {__byte_perm(evens, 0, 0x2404), __byte_perm(odds, 0, 0x2404),
+                            __byte_perm(evens, 0, 0x3414), __byte_perm(odds, 0, 0x3414)};
+    out[0]               = *reinterpret_cast<const half2*>(&w[0]);
+    out[1]               = *reinterpret_cast<const half2*>(&w[1]);
+    out[2]               = *reinterpret_cast<const half2*>(&w[2]);
+    out[3]               = *reinterpret_cast<const half2*>(&w[3]);
+}
+
+__device__ __forceinline__ float pk_pair_lo(unsigned w) {
+    return __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(w & 0xFFFFu)));
+}
+__device__ __forceinline__ float pk_pair_hi(unsigned w) {
+    return __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(w >> 16)));
+}
+
+__device__ __forceinline__ void pk_mma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
+                                          unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
+                   "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void)c;
+    (void)a0;
+    (void)a1;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
+// The prefill product of one (expert, 32-pair tile): a block of eight warps x 32 output columns.
+// Activations are the MMA's A (eight tokens a fragment), weights the B (quad pairs split the 32
+// columns). Each block stages the tile's activation rows in shared memory (one chunk of four
+// 16-k groups at a time, double buffered) instead of each warp re-reading them from global; the
+// lane count of token tiles is a template parameter so the MMA loops carry no predicates.
+template <int K, int N, int NRB>
+__device__ __forceinline__ void pk_tile(
+    const uint2* __restrict__ cb, const std::uint8_t* __restrict__ sb,
+    const __half* __restrict__ plane, std::int64_t k_padded, int first, int columns,
+    const std::int32_t* __restrict__ sorted, const float* __restrict__ factors, const int lane,
+    const int r8, const int qp, const int h, const int nt, __half (*sa)[32][72],
+    float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int G = K / 16, CH = 4, chunks = G / CH;
+    const int tid = int(threadIdx.x);
+    float acc[NRB][8];
+#pragma unroll
+    for (int rb = 0; rb < NRB; ++rb) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { acc[rb][i] = 0.f; }
+    }
+    const auto load_chunk = [&](int c, int buf) {
+        const int tok = tid >> 3, seg = tid & 7;
+        const uint4 v = *reinterpret_cast<const uint4*>(
+            plane + std::int64_t(first + (tok < columns ? tok : 0)) * k_padded + c * 64 + seg * 8);
+        *reinterpret_cast<uint4*>(&sa[buf][tok][seg * 8]) = v;
+    };
+    load_chunk(0, 0);
+    const half2 fold = __float2half2_rn(16384.f);
+    for (int c = 0; c < chunks; ++c) {
+        __syncthreads();
+        const int buf = c & 1;
+        const int g0  = c * CH;
+#pragma unroll
+        for (int j = 0; j < CH; ++j) {
+            const int g        = g0 + j;
+            const uint2 q      = cb[std::size_t(g) * 32];
+            const unsigned se  = sb[std::size_t(g >> 1) * 32];
+            const float sf     = se ? __uint_as_float(unsigned(se) << 23) : 0x1p-127f;
+            const __half2 sc   = __half2half2(__float2half_rn(sf));
+            half2 t[8];
+            pk_fp4x8(q.x, t);
+            pk_fp4x8(q.y, t + 4);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { t[i] = __hmul2(__hmul2(t[i], fold), sc); }
+            const unsigned* bb = reinterpret_cast<const unsigned*>(t);
+            uint4 a0[NRB], a1[NRB];
+#pragma unroll
+            for (int rb = 0; rb < NRB; ++rb) {
+                const __half* xr = &sa[buf][rb * 8 + r8][j * 16];
+                a0[rb]           = *reinterpret_cast<const uint4*>(xr);
+                a1[rb]           = *reinterpret_cast<const uint4*>(xr + 8);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const unsigned b0 = bb[2 * e], b1 = bb[2 * e + 1];
+#pragma unroll
+                for (int rb = 0; rb < NRB; ++rb) {
+                    const unsigned x0 = (e < 2) ? (e == 0 ? a0[rb].x : a0[rb].z)
+                                                : (e == 2 ? a1[rb].x : a1[rb].z);
+                    const unsigned x1 = (e < 2) ? (e == 0 ? a0[rb].y : a0[rb].w)
+                                                : (e == 2 ? a1[rb].y : a1[rb].w);
+                    pk_mma884(acc[rb], x0, x1, b0, b1);
+                }
+            }
+        }
+        if (c + 1 < chunks) { load_chunk(c + 1, buf ^ 1); }
+    }
+#pragma unroll
+    for (int rb = 0; rb < NRB; ++rb) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = rb * 8 + ((i & 2) | (h ? 4 : 0) | (lane & 1));
+            const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            if (row < columns) {
+                out[std::int64_t(sorted[first + row]) * N + nt * 32 + qp * 8 + col] =
+                    acc[rb][i] * factors[first + row];
+            }
+        }
+    }
+#endif
+}
+
+template <int K, int N>
+__global__ void __launch_bounds__(256) prepacked_moe_kernel(
+    const void* const* __restrict__ table, std::int64_t k_padded,
+    const __half* __restrict__ plane, const float* __restrict__ factors,
+    const std::int32_t* __restrict__ bounds, const std::int32_t* __restrict__ sorted,
+    const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ tile_count,
+    float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int G = K / 16, kTiles = N / 32;
+    if (int(blockIdx.y) >= *tile_count) { return; }
+    const int tile    = tiles[blockIdx.y];
+    const int expert  = tile & 0xFFFF;
+    const int first   = bounds[expert] + (tile >> 16) * 32;
+    const int columns = min(32, bounds[expert + 1] - first);
+    const int nrb     = (columns + 7) >> 3;
+    const int nt      = int(blockIdx.x) * 8 + int(threadIdx.x >> 5);
+    const int lane    = int(threadIdx.x & 31), qp = (lane >> 2) & 3, h = lane >> 4;
+    const int r8      = (lane & 3) + 4 * h;
+    const uint2* codes = static_cast<const uint2*>(table[expert]);
+    const std::uint8_t* scales =
+        reinterpret_cast<const std::uint8_t*>(codes + std::size_t(kTiles) * G * 32);
+    const uint2* cb        = codes + std::size_t(nt) * G * 32 + lane;
+    const std::uint8_t* sb = scales + std::size_t(nt) * (G / 2) * 32 + lane;
+    __shared__ __align__(16) __half sa[2][32][72];
+    if (nrb == 4) {
+        pk_tile<K, N, 4>(cb, sb, plane, k_padded, first, columns, sorted, factors, lane, r8, qp, h,
+                         nt, sa, out);
+    } else if (nrb == 3) {
+        pk_tile<K, N, 3>(cb, sb, plane, k_padded, first, columns, sorted, factors, lane, r8, qp, h,
+                         nt, sa, out);
+    } else if (nrb == 2) {
+        pk_tile<K, N, 2>(cb, sb, plane, k_padded, first, columns, sorted, factors, lane, r8, qp, h,
+                         nt, sa, out);
+    } else {
+        pk_tile<K, N, 1>(cb, sb, plane, k_padded, first, columns, sorted, factors, lane, r8, qp, h,
+                         nt, sa, out);
+    }
+#else
+    (void)table; (void)k_padded; (void)plane; (void)factors; (void)bounds; (void)sorted;
+    (void)tiles; (void)tile_count; (void)out;
+#endif
+}
+
+// Few pairs on Volta from the prepacked layout: block (row tile of 32, pair), four warps
+// splitting the K groups; lane l owns row col(l).
+template <int K, int N, bool Up>
+__global__ void __launch_bounds__(128) pk_narrow_kernel(const void* const* __restrict__ table,
+                                                        const int* __restrict__ ids,
+                                                        const B* __restrict__ x,
+                                                        B* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int G = K / 16, kTiles = N / 32;
+    __shared__ float xs[K];
+    __shared__ float part[4][32];
+    const int pair = int(blockIdx.y), e = ids[pair];
+    if (e < 0) { return; }
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const auto* from = reinterpret_cast<const uint2*>(
+        x + std::int64_t(Up ? pair / selected : pair) * K);
+    for (int i = tid; i < K / 4; i += 128) {
+        const uint2 bits = from[i];
+        reinterpret_cast<float4*>(xs)[i] =
+            make_float4(pk_pair_lo(bits.x), pk_pair_hi(bits.x), pk_pair_lo(bits.y),
+                        pk_pair_hi(bits.y));
+    }
+    __syncthreads();
+    const uint2* codes = static_cast<const uint2*>(table[(Up ? 0 : 3) * experts + e]);
+    const std::uint8_t* scales =
+        reinterpret_cast<const std::uint8_t*>(codes + std::size_t(kTiles) * G * 32);
+    const int tile          = int(blockIdx.x);
+    const uint2* cb         = codes + std::size_t(tile) * G * 32 + lane;
+    const std::uint8_t* sb  = scales + std::size_t(tile) * (G / 2) * 32 + lane;
+    float acc = 0.f;
+    for (int g = warp; g < G; g += 4) {
+        const uint2 q     = cb[std::size_t(g) * 32];
+        const unsigned se = sb[std::size_t(g >> 1) * 32];
+        const float sff   = se ? __uint_as_float((unsigned(se) + 14u) << 23) : 0x1p-113f;
+        half2 w[8];
+        pk_fp4x8(q.x, w);
+        pk_fp4x8(q.y, w + 4);
+        const float* xg = xs + g * 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 wf = __half22float2(w[j]);
+            acc = fmaf(__fmul_rn(wf.x, sff), xg[2 * j], acc);
+            acc = fmaf(__fmul_rn(wf.y, sff), xg[2 * j + 1], acc);
+        }
+    }
+    part[warp][lane] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        const float sum = (part[0][lane] + part[1][lane]) + (part[2][lane] + part[3][lane]);
+        const int row   = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+        y[std::int64_t(pair) * N + tile * 32 + row] =
+            __float2bfloat16_rn(Up ? relu2(sum) : sum);
+    }
+#else
+    (void)table;
+    (void)ids;
+    (void)x;
+    (void)y;
+#endif
+}
+
 } // namespace
 
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
@@ -378,11 +647,56 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 }
 
 void narrow_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
-                    B* intermediate, B* products, int n, cudaStream_t stream) {
-    narrow_kernel<latent, width, true>
-        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, ids, input, intermediate);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-        l.w2, table, ids, intermediate, products);
+                    B* intermediate, B* products, int n, cudaStream_t stream, bool prepacked) {
+    if (prepacked) {
+        pk_narrow_kernel<latent, width, true><<<dim3(width / 32, n * selected), 128, 0, stream>>>(
+            table, ids, input, intermediate);
+        pk_narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+            table, ids, intermediate, products);
+    } else {
+        narrow_kernel<latent, width, true>
+            <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, ids, input,
+                                                                 intermediate);
+        narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
+            l.w2, table, ids, intermediate, products);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Host: the product kernels' launch over the routing's 32-pair tiles.
+template <int K, int N>
+static void launch_prepacked(const void* const* table, const ops::gguf::MoeRouting& routing,
+                             int max_active, int pairs, int k_padded, const void* activation,
+                             float* out, cudaStream_t stream) {
+    const auto* plane   = static_cast<const __half*>(activation);
+    const auto* factors = reinterpret_cast<const float*>(plane + std::size_t(pairs) * k_padded);
+    const int listed    = (pairs + 31) / 32 + max_active;
+    if (listed > routing.tile_capacity) {
+        throw std::invalid_argument("mistral5 prepacked experts: too few listed tiles");
+    }
+    prepacked_moe_kernel<K, N><<<dim3(N / 256, listed), 256, 0, stream>>>(
+        table, k_padded, plane, factors, routing.bounds, routing.sorted,
+        routing.tiles + std::size_t(routing.tile_capacity), routing.tile_count + 1, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void prepack_mxfp4_experts(void* bank, int count, int rows, int k, void* temp,
+                           std::size_t temp_bytes, cudaStream_t stream) {
+    if (count <= 0 || rows <= 0 || rows % 32 != 0 || k <= 0 || k % 32 != 0) {
+        throw std::invalid_argument("mistral5 prepack: unsupported expert bank geometry");
+    }
+    const std::int64_t stride = std::int64_t(rows) * (k / 32 * 17);
+    const int groups = k / 16, tiles = rows / 32;
+    const int chunk = std::max(1, std::min(count, int(temp_bytes / std::size_t(stride))));
+    auto* const bytes = static_cast<std::uint8_t*>(bank);
+    for (int e0 = 0; e0 < count; e0 += chunk) {
+        const int m = std::min(chunk, count - e0);
+        CUDA_CHECK(cudaMemcpyAsync(temp, bytes + std::int64_t(e0) * stride,
+                                   std::size_t(m) * stride, cudaMemcpyDeviceToDevice, stream));
+        prepack_mxfp4_kernel<<<dim3(groups, tiles, m), 32, 0, stream>>>(
+            static_cast<const std::uint8_t*>(temp), bytes + std::int64_t(e0) * stride, rows, k,
+            stride, groups, tiles);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -394,10 +708,16 @@ std::size_t expert_workspace_bytes(int n) {
     return bytes;
 }
 
+template <int K, int N>
+static void launch_prepacked(const void* const* table, const ops::gguf::MoeRouting& routing,
+                             int max_active, int pairs, int k_padded, const void* activation,
+                             float* out, cudaStream_t stream);
+
 // Volta: the FP16 tensor-core products over the same MXFP4 blocks, the pairs grouped by expert
 // for each chunk of kSm70Tokens tokens.
 void volta_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
-                   B* intermediate, B* products, void* workspace, int n, cudaStream_t stream) {
+                   B* intermediate, B* products, void* workspace, int n, cudaStream_t stream,
+                   bool prepacked) {
     auto* const extra = reinterpret_cast<std::byte*>(
         (reinterpret_cast<std::uintptr_t>(workspace) +
          ops::gguf::moe_routing_bytes(experts, n * selected) + 255) /
@@ -445,14 +765,26 @@ void volta_experts(const Layer& l, const void* const* table, const int* ids, con
         auto* const out_rows = products + std::int64_t(t0) * selected * latent;
         const auto* const x = input + std::int64_t(t0) * latent;
         ops::gguf::quantize_moe_matrix_activation(plan1, x, r, pairs, selected, act_in, stream);
-        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w1, r, active, pairs, true, act_in,
-                                      up_out, stream);
+        if (prepacked) {
+            launch_prepacked<latent, width>(static_cast<const void* const*>(tables), r, active,
+                                            pairs, plan1.k_padded, act_in, up_out, stream);
+        } else {
+            ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w1, r, active, pairs, true,
+                                          act_in, up_out, stream);
+        }
         const std::int64_t up_count = std::int64_t(pairs) * width;
         sm70_activate_kernel<<<unsigned((up_count + 255) / 256), 256, 0, stream>>>(up_out, inter,
                                                                                    up_count);
         ops::gguf::quantize_moe_matrix_activation(plan2, inter, r, pairs, 1, middle, stream);
-        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w2, r, active, pairs, true, middle,
-                                      down_out, stream);
+        if (prepacked) {
+            launch_prepacked<width, latent>(static_cast<const void* const*>(tables) +
+                                                3 * std::size_t(experts),
+                                            r, active, pairs, plan2.k_padded, middle, down_out,
+                                            stream);
+        } else {
+            ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, w2, r, active, pairs, true,
+                                          middle, down_out, stream);
+        }
         const std::int64_t down_count = std::int64_t(pairs) * latent;
         sm70_round_kernel<<<unsigned((down_count + 255) / 256), 256, 0, stream>>>(down_out, out_rows,
                                                                                   down_count);
@@ -461,7 +793,8 @@ void volta_experts(const Layer& l, const void* const* table, const int* ids, con
 }
 
 void grouped_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
-                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream) {
+                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream,
+                     bool prepacked) {
     const int pairs = n * selected;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, experts, workspace, stream);
     const int slots = std::min(pairs, experts);
@@ -473,7 +806,8 @@ void grouped_experts(const Layer& l, const void* const* table, const int* ids, c
             <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                 l.w2, table, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
     } else if (tier == ops::DeviceTier::Volta) {
-        volta_experts(l, table, ids, input, intermediate, products, workspace, n, stream);
+        volta_experts(l, table, ids, input, intermediate, products, workspace, n, stream,
+                      prepacked);
         return;
     } else {
         grouped_simt_kernel<latent, width, true><<<dim3(width / 8, slots), 128, 0, stream>>>(

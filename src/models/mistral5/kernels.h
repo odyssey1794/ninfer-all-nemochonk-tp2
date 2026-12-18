@@ -53,8 +53,10 @@ void moe(const Layer& layer, const void* const* table, const int* ids, const flo
          cudaStream_t stream);
 std::size_t expert_workspace_bytes(int n);
 // The products of a call of fewer than grouped_pairs pairs, but for those whose ID is -1.
+// `prepacked`: the banks are in the Volta mma fragment layout (prepack_mxfp4_experts).
 void narrow_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
-                    B* intermediate, B* products, int n, cudaStream_t stream);
+                    B* intermediate, B* products, int n, cudaStream_t stream,
+                    bool prepacked = false);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
 // that there are any (ExpertDelivery::Call).
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
@@ -69,7 +71,13 @@ void combine_partial(const B* products, const float* weights, const int* ids, fl
 void combine_norm(const float* z, Weight norm, B* result, int n, cudaStream_t stream);
 void add_partial(float* into, const float* from, int count, cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
-                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream);
+                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream,
+                     bool prepacked = false);
+// Volta: permute an expert bank's MXFP4 rows into the mma.m8n8k4 fragment layout (in place, a
+// chunk of experts at a time through `temp`): [tile N/32][group K/16][lane 32] uint2 codes, then
+// [tile][group/2][lane 32] E8M0 bytes. Same bytes as the GGUF blocks (17 per 32 values).
+void prepack_mxfp4_experts(void* bank, int experts, int rows, int k, void* temp,
+                           std::size_t temp_bytes, cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;

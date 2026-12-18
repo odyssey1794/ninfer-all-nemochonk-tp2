@@ -343,6 +343,23 @@ struct Executor::Impl {
             ExpertLane& lane = expert_lanes[r];
             lane.stream      = r == 0 ? stream : nullptr;
             if (r > 0) { CUDA_CHECK(cudaStreamCreateWithFlags(&lane.stream, cudaStreamNonBlocking)); }
+            // Volta: permute this rank's expert banks in place into the mma.m8n8k4 fragment
+            // layout the prepacked products read (a chunk of experts at a time through a 32 MiB
+            // staging buffer).
+            if (!tensor_cores && ops::detail::sm70::takes_bf16_product()) {
+                DeviceBuffer prepack_temp(std::size_t(32) << 20);
+                for (std::size_t block = 0; block < blocks; ++block) {
+                    const auto& share = model.expert_shares[block][r];
+                    if (share.experts == 0) { continue; }
+                    kernels::prepack_mxfp4_experts(const_cast<void*>(share.w1), int(share.experts),
+                                                   width, latent, prepack_temp.p, prepack_temp.bytes,
+                                                   lane.stream);
+                    kernels::prepack_mxfp4_experts(const_cast<void*>(share.w2), int(share.experts),
+                                                   latent, width, prepack_temp.p, prepack_temp.bytes,
+                                                   lane.stream);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(lane.stream));
+            }
             lane.intermediate = DeviceBuffer(pairs * width * sizeof(B));
             lane.products     = DeviceBuffer(pairs * latent * sizeof(B));
             lane.routing      = DeviceBuffer(kernels::expert_workspace_bytes(most));
@@ -794,9 +811,9 @@ struct Executor::Impl {
         auto* products    = static_cast<B*>(lane.products.p);
         if (!narrow(n)) {
             kernels::grouped_experts(l, table, local, input, inter, products, lane.routing.p, n,
-                                     lane.stream);
+                                     lane.stream, true);
         } else {
-            kernels::narrow_experts(l, table, local, input, inter, products, n, lane.stream);
+            kernels::narrow_experts(l, table, local, input, inter, products, n, lane.stream, true);
         }
         kernels::combine_partial(products, weights, local, partial, n, lane.stream);
     }
