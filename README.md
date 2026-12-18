@@ -1,7 +1,8 @@
 # NInfer-all — Tesla V100 (sm_70) fork: NemoChonk Nano TP2
 
 Fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) adding two-GPU
-tensor-parallel execution for **Mistral 5 Nano / NemoChonk Nano 95B-A7B** on Tesla V100: the
+tensor-parallel execution for **Mistral 5 Nano / NemoChonk Nano 95B-A7B** on 2× Tesla V100 PCIe
+32 GB: the
 routed expert bank is divided across two cards over a flint-style expert exchange; dense weights
 stay on rank 0 apart from `wk` for narrow calls, the upper half of the verify logits head, and its
 Q5_0 draft copy on rank 1. The Volta path adds FP16 tensor-core dense and prepacked MXFP4 expert
@@ -30,8 +31,8 @@ hf download WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all \
 
 ## Build (sm_70)
 
-Tested on Debian 12, gcc-12/g++-12, CMake ≥ 3.28, CUDA 12.9 (`nvcc` 12.9.86). Full upstream
-prerequisites: [docs/build-linux.md](docs/build-linux.md). Media sources (ffmpeg, dav1d, mbedtls)
+Tested on 2× Tesla V100 PCIe 32 GB (sm_70), Debian 12, gcc-12/g++-12, CMake ≥ 3.28, CUDA 12.9
+(`nvcc` 12.9.86). Full upstream prerequisites: [docs/build-linux.md](docs/build-linux.md). Media sources (ffmpeg, dav1d, mbedtls)
 are fetched by `scripts/fetch-media-sources.sh`; `meson` is needed for dav1d.
 
 ```bash
@@ -47,7 +48,7 @@ cmake --build build-sm70 --parallel 4
 
 ## Launch
 
-Two 32 GB Tesla V100s (sm_70, CUDA 12.9 build). Host RAM holds the pinned token embedding
+Tested on two 32 GB Tesla V100 PCIe cards (sm_70, CUDA 12.9 build). Host RAM holds the pinned token embedding
 (1.5 GiB), the streamed vision blocks (3.05 GiB) and the default 8 GiB context cache — leave
 ~16 GiB or more free.
 
@@ -74,7 +75,7 @@ Decode uses the automatic 2 MTP drafts (`--spec mtp --draft-tokens N` overrides,
 
 ## Benchmarks
 
-NemoChonk-Nano-95B-A7B-Preview MXFP4, 2× Tesla V100 32 GB, TP2 (flags above), 2 MTP drafts,
+NemoChonk-Nano-95B-A7B-Preview MXFP4, 2× Tesla V100 PCIe 32 GB, TP2 (flags above), 2 MTP drafts,
 temperature 0, 128 new tokens per request, measured 2026-12-19:
 
 | Context (prompt tokens) | Prefill (tok/s) | TTFT | Decode (tok/s) | Draft acceptance |
