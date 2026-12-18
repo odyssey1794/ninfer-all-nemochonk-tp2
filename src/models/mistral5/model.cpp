@@ -188,6 +188,22 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             l.state = out.recurrent++;
             bind(l.q, a + "wq/weight", {3072, hidden});
             bind(l.k, a + "wk/weight", {9216, hidden});
+            if (!out.expert_owners.empty()) {
+                // Expert parallelism: rank 1 also holds the whole wk matrix so a narrow (decode)
+                // mixer call can project k on the card rank 0 is not reading.
+                const auto& bindings = reader.directory().bindings;
+                const auto found     = bindings.find(component + a + "wk/weight");
+                if (found != bindings.end() && !found->second.parts.empty()) {
+                    artifact::ObjectSelection selection;
+                    selection.rows.emplace_back(0, std::uint64_t(9216));
+                    selection.columns.emplace_back(0, std::uint64_t(hidden));
+                    l.k_peer.coded  = false;
+                    l.k_peer.values = std::int64_t(9216) * hidden;
+                    pending.emplace_back(&l.k_peer.data,
+                                         binder.select_device(found->second.parts.front().object,
+                                                              std::move(selection), 1));
+                }
+            }
             bind(l.v, a + "wv/weight", {4608, hidden});
             bind(l.q_conv, a + "q_conv1d/weight", {3072, 4});
             bind(l.k_conv, a + "k_conv1d/weight", {9216, 4});

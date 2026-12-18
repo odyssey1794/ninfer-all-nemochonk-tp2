@@ -34,6 +34,7 @@ struct Layer {
     int state = -1, bank = -1;
     Connection mixer, ffn;
     Matrix q{}, k{}, v{}, out{};
+    Matrix k_peer{}; // TP: the whole wk on rank 1 for the narrow mixer split
     Matrix decay{}, beta{}, gate{};
     Weight q_conv{}, k_conv{}, v_conv{}, a_log{}, dt{}, o_norm{};
     Matrix idx_q{}, idx_k{}, idx_w{};

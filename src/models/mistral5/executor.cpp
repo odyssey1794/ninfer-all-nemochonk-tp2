@@ -80,6 +80,10 @@ struct Executor::Impl {
     DeviceBuffer sm70_product; // linear_fp16()'s: FP16 planes of the Volta/Turing wide product
     DeviceBuffer draft_head, draft_act; // Q5_0 draft copy of the logits head (no proposal head)
     DeviceBuffer draft_head_hi, draft_act_hi, draft_logits_hi; // its rank 1 rows [head_split, vocab)
+    DeviceBuffer k_hi_x, k_hi_out; // TP narrow M-layer mixer: x and wk output on rank 1
+    cudaEvent_t k_begin = nullptr, k_done = nullptr; // k split: x ready / wk rows done
+    cudaStream_t k_stream = nullptr; // rank 1's stream for the wk projection (beside its experts)
+    bool k_split_ready = false;
     DeviceBuffer attention_split; // merge parts of a split SIMT attention call of a few tokens
     cudaEvent_t head_begin = nullptr, head_done = nullptr; // TP head split: x ready / peer rows done
     bool head_split_ready = false;
@@ -308,6 +312,12 @@ struct Executor::Impl {
                     convert(l.beta), convert(l.gate), convert(l.idx_q), convert(l.idx_k),
                     convert(l.up), convert(l.down), convert(l.router), convert(l.compress),
                     convert(l.expand);
+                if (l.k_peer.data) {
+                    RankBinding bind(device, 1);
+                    kernels::dense_to_f16(l.k_peer.data, l.k_peer.values, nullptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    l.k_peer.f16 = true;
+                }
             };
             for (const Layer& l : model.layers) { convert_layer(l); }
             if (model.mtp) {
@@ -447,6 +457,22 @@ struct Executor::Impl {
                                        std::size_t(vocab - model.head_split) * sizeof(B));
             }
             head_split_ready = true;
+        }
+        const auto any_k = std::any_of(model.layers.begin(), model.layers.end(),
+                                       [](const Layer& l) { return l.k_peer.data != nullptr; });
+        if (any_k && device.size() > 1) {
+            {
+                RankBinding bind(device, 0);
+                CUDA_CHECK(cudaEventCreateWithFlags(&k_begin, cudaEventDisableTiming));
+            }
+            {
+                RankBinding bind(device, 1);
+                CUDA_CHECK(cudaEventCreateWithFlags(&k_done, cudaEventDisableTiming));
+                CUDA_CHECK(cudaStreamCreateWithFlags(&k_stream, cudaStreamNonBlocking));
+                k_hi_x   = DeviceBuffer(std::size_t(kernels::projection_tokens) * hidden * sizeof(B));
+                k_hi_out = DeviceBuffer(std::size_t(kernels::projection_tokens) * 9216 * sizeof(B));
+            }
+            k_split_ready = true;
         }
         memory.workspace_bytes += expert_pack.bytes;
     }
@@ -766,7 +792,32 @@ struct Executor::Impl {
                              project(l.decay, 24),
                              project(l.gate, 1536),
                              tmp};
-            run_projections();
+            // A few tokens with the k split: rank 1 reads the whole wk beside rank 0's other
+            // five projections; one peer copy fills d.k.
+            if (k_split_ready && l.k_peer.data && n <= kernels::projection_tokens) {
+                const auto bytes = std::size_t(hidden) * n * sizeof(B);
+                CUDA_CHECK(cudaMemcpyPeerAsync(k_hi_x.p, 1, x, 0, bytes, stream));
+                CUDA_CHECK(cudaEventRecord(k_begin, stream));
+                kernels::Projection rest[kernels::projection_parts];
+                int rest_count = 0;
+                for (int i = 0; i < count; ++i) {
+                    if (i == 1) { continue; } // matrices[1] is wk
+                    rest[rest_count++] = matrices[i];
+                }
+                kernels::project(rest, rest_count, x, hidden, n, stream);
+                {
+                    RankBinding bind(context, 1);
+                    CUDA_CHECK(cudaStreamWaitEvent(k_stream, k_begin, 0));
+                    const kernels::Projection one{l.k_peer, k_hi_out.p, 9216, false};
+                    kernels::project(&one, 1, static_cast<const B*>(k_hi_x.p), hidden, n, k_stream);
+                    CUDA_CHECK(cudaEventRecord(k_done, k_stream));
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(stream, k_done, 0));
+                CUDA_CHECK(cudaMemcpyPeerAsync(d.k, 0, k_hi_out.p, 1,
+                                               std::size_t(9216) * n * sizeof(B), stream));
+            } else {
+                run_projections();
+            }
             read_ahead({{l.out, hidden, 1536}, {l.up, width}, {l.down, hidden, width}});
             each([&](const Part& part, int row, int m, const int*) {
                 auto* state = reinterpret_cast<float*>(
