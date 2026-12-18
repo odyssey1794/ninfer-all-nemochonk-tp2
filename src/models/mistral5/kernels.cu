@@ -406,7 +406,7 @@ __global__ void attention_split_kernel(Attention a, const B* cache, const int* p
 __global__ void __launch_bounds__(256) attention_kernel(Attention a, const B* cache,
                                                        const int* position) {
     // Half precision keeps the four heads' score rows in 16 KiB, the two-head kernel's footprint.
-    __shared__ __half score[4][index_top];
+    __shared__ __align__(16) __half score[4][index_top];
     const int bx = blockIdx.x, t = bx / 4, group = bx % 4, tid = threadIdx.x, lane = tid & 31;
     const int row = t * 16 + 4 * group;
     const int end = *position + t + 1, count = min(end, index_top);
@@ -436,11 +436,20 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const B* ca
             d       = fmaf(q3[h].x, k3.x, d), d = fmaf(q3[h].y, k3.y, d);
             dot[h]  = d;
         }
+        // Two heads' reductions share one butterfly: both partial dots scale by 1/16 first, so
+        // the packed halves stay around the score's own magnitude. Halves the shuffle count.
 #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const float z = warp_sum(dot[h]) * (1.f / 16.f);
-            if (!lane) { score[h][p] = __float2half_rn(z); }
-            high[h] = fmaxf(high[h], z);
+        for (int h = 0; h < 4; h += 2) {
+            __half2 v = __floats2half2_rn(dot[h] * (1.f / 16.f), dot[h + 1] * (1.f / 16.f));
+#pragma unroll
+            for (int i = 16; i; i >>= 1) { v = __hadd2(v, __shfl_xor_sync(0xffffffffu, v, i)); }
+            const float2 z = __half22float2(v);
+            if (!lane) {
+                score[h][p]     = __float2half_rn(z.x);
+                score[h + 1][p] = __float2half_rn(z.y);
+            }
+            high[h]     = fmaxf(high[h], z.x);
+            high[h + 1] = fmaxf(high[h + 1], z.y);
         }
     }
 #pragma unroll
@@ -456,8 +465,10 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const B* ca
         sum0 += w0, sum1 += w1, sum2 += w2, sum3 += w3;
     }
     sum0 = reduce(sum0), sum1 = reduce(sum1), sum2 = reduce(sum2), sum3 = reduce(sum3);
-    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
-    // Four keys at a time: the loads issue together instead of one up the other's latency.
+    float o[4] = {0.f, 0.f, 0.f, 0.f};
+    const float sums[4] = {sum0, sum1, sum2, sum3};
+    // Four keys at a time: the loads issue together instead of one up the other's latency, and a
+    // score pair (p, p + 1) comes from one shared half2 read.
     int p = 0;
     for (; p + 4 <= count; p += 4) {
         const int s0 = end > index_top ? top[p] : p, s1 = end > index_top ? top[p + 1] : p + 1;
@@ -467,25 +478,24 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const B* ca
         const float v1 = get(cache, s1 * cache_width + 256 + tid);
         const float v2 = get(cache, s2 * cache_width + 256 + tid);
         const float v3 = get(cache, s3 * cache_width + 256 + tid);
-        o0 = fmaf(__half2float(score[0][p]), v0, o0), o0 = fmaf(__half2float(score[0][p + 1]), v1, o0);
-        o0 = fmaf(__half2float(score[0][p + 2]), v2, o0), o0 = fmaf(__half2float(score[0][p + 3]), v3, o0);
-        o1 = fmaf(__half2float(score[1][p]), v0, o1), o1 = fmaf(__half2float(score[1][p + 1]), v1, o1);
-        o1 = fmaf(__half2float(score[1][p + 2]), v2, o1), o1 = fmaf(__half2float(score[1][p + 3]), v3, o1);
-        o2 = fmaf(__half2float(score[2][p]), v0, o2), o2 = fmaf(__half2float(score[2][p + 1]), v1, o2);
-        o2 = fmaf(__half2float(score[2][p + 2]), v2, o2), o2 = fmaf(__half2float(score[2][p + 3]), v3, o2);
-        o3 = fmaf(__half2float(score[3][p]), v0, o3), o3 = fmaf(__half2float(score[3][p + 1]), v1, o3);
-        o3 = fmaf(__half2float(score[3][p + 2]), v2, o3), o3 = fmaf(__half2float(score[3][p + 3]), v3, o3);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float2 wa = __half22float2(*reinterpret_cast<const __half2*>(&score[h][p]));
+            const float2 wb = __half22float2(*reinterpret_cast<const __half2*>(&score[h][p + 2]));
+            o[h] = fmaf(wa.x, v0, o[h]), o[h] = fmaf(wa.y, v1, o[h]);
+            o[h] = fmaf(wb.x, v2, o[h]), o[h] = fmaf(wb.y, v3, o[h]);
+        }
     }
     for (; p < count; ++p) {
         const int pos = end > index_top ? top[p] : p;
         const float v = get(cache, pos * cache_width + 256 + tid);
-        o0 = fmaf(__half2float(score[0][p]), v, o0), o1 = fmaf(__half2float(score[1][p]), v, o1);
-        o2 = fmaf(__half2float(score[2][p]), v, o2), o3 = fmaf(__half2float(score[3][p]), v, o3);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) { o[h] = fmaf(__half2float(score[h][p]), v, o[h]); }
     }
-    a.out[row * 256 + tid]           = __float2bfloat16_rn(o0 / sum0);
-    a.out[(row + 1) * 256 + tid]     = __float2bfloat16_rn(o1 / sum1);
-    a.out[(row + 2) * 256 + tid]     = __float2bfloat16_rn(o2 / sum2);
-    a.out[(row + 3) * 256 + tid]     = __float2bfloat16_rn(o3 / sum3);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        a.out[(row + h) * 256 + tid] = __float2bfloat16_rn(o[h] / sums[h]);
+    }
 }
 
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
