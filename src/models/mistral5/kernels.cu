@@ -377,13 +377,22 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
     int end = *position + t + 1, count = min(end, index_top);
     const int* top = a.top + t * index_top;
     int lane       = tid & 31;
-    float q[8];
-    for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
+    // Lane l holds columns 8 l .. 8 l + 7 of the 256: one 16-byte load a row and a key.
+    const uint4 qb = *reinterpret_cast<const uint4*>(a.q + row * 256 + 8 * lane);
+    const float2 q0 = pair_of(qb.x), q1 = pair_of(qb.y), q2 = pair_of(qb.z),
+                 q3 = pair_of(qb.w);
     float high = -FLT_MAX;
     for (int p = tid / 32; p < count; p += 8) {
-        const B* k = cache + (end > index_top ? top[p] : p) * cache_width;
-        float dot  = 0;
-        for (int j = 0; j < 8; ++j) { dot += q[j] * get(k, j * 32 + lane); }
+        const int at = end > index_top ? top[p] : p;
+        const uint4 kb = *reinterpret_cast<const uint4*>(
+            cache + std::int64_t(at) * cache_width + 8 * lane);
+        const float2 k0 = pair_of(kb.x), k1 = pair_of(kb.y), k2 = pair_of(kb.z),
+                     k3 = pair_of(kb.w);
+        float dot = 0.f;
+        dot = fmaf(q0.x, k0.x, dot), dot = fmaf(q0.y, k0.y, dot);
+        dot = fmaf(q1.x, k1.x, dot), dot = fmaf(q1.y, k1.y, dot);
+        dot = fmaf(q2.x, k2.x, dot), dot = fmaf(q2.y, k2.y, dot);
+        dot = fmaf(q3.x, k3.x, dot), dot = fmaf(q3.y, k3.y, dot);
         float z = warp_sum(dot) * (1.f / 16.f);
         if (!lane) { score[p] = z; }
         high = fmaxf(high, z);
@@ -397,8 +406,23 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
     }
     sum       = reduce(sum);
     float out = 0;
-    for (int p = 0; p < count; ++p) {
-        int pos = end > index_top ? top[p] : p;
+    // Four keys at a time: the loads issue together instead of one up the other's latency.
+    int p = 0;
+    for (; p + 4 <= count; p += 4) {
+        const int s0 = end > index_top ? top[p] : p, s1 = end > index_top ? top[p + 1] : p + 1;
+        const int s2 = end > index_top ? top[p + 2] : p + 2,
+                  s3 = end > index_top ? top[p + 3] : p + 3;
+        const float v0 = get(cache, s0 * cache_width + 256 + tid);
+        const float v1 = get(cache, s1 * cache_width + 256 + tid);
+        const float v2 = get(cache, s2 * cache_width + 256 + tid);
+        const float v3 = get(cache, s3 * cache_width + 256 + tid);
+        out = fmaf(score[p], v0, out);
+        out = fmaf(score[p + 1], v1, out);
+        out = fmaf(score[p + 2], v2, out);
+        out = fmaf(score[p + 3], v3, out);
+    }
+    for (; p < count; ++p) {
+        const int pos = end > index_top ? top[p] : p;
         out += score[p] * get(cache, pos * cache_width + 256 + tid);
     }
     a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum);
