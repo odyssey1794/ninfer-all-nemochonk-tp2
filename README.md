@@ -1,20 +1,76 @@
-# NInfer-all — Tesla V100 (sm_70) fork with NemoChonk Nano TP2
+# NInfer-all — Tesla V100 (sm_70) fork: NemoChonk Nano TP2
 
 Fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) adding two-GPU
-tensor-parallel execution for **Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview** (MXFP4 v4
-artifact) on Tesla V100: the routed expert bank is divided across two cards over a flint-style
-expert exchange; dense weights stay on rank 0 apart from `wk` for narrow calls, the upper half
-of the verify logits head, and its Q5_0 draft copy on rank 1. The Volta path adds FP16
-tensor-core dense and prepacked MXFP4 expert products, SIMT attention, and a Q5_0 draft head.
+tensor-parallel execution for **Mistral 5 Nano / NemoChonk Nano 95B-A7B** on Tesla V100: the
+routed expert bank is divided across two cards over a flint-style expert exchange; dense weights
+stay on rank 0 apart from `wk` for narrow calls, the upper half of the verify logits head, and its
+Q5_0 draft copy on rank 1. The Volta path adds FP16 tensor-core dense and prepacked MXFP4 expert
+products, SIMT attention, and a Q5_0 draft head.
 
-- **KV cache:** stored in E4M3 rows by default (`--kv-dtype fp8`): keys, values and index keys as
-  E4M3 codes plus one power-of-two exponent per 128, 656 B/token/layer against 1,280 B in BF16;
-  the MTP layer keeps BF16.
-- **Vision:** `--vision --vision-residency overlay` streams the 30 Pixtral encoder blocks (3.05 GiB)
-  from pinned host RAM through two 104 MiB device slots; only the patch embedding, merger,
-  projector and norms stay on the card.
+## Model
 
-Run: `ninfer-serve <model>.ninfer --devices 0,1 --tensor-parallel --expert-residency device --embedding-residency host --vision --vision-residency overlay --max-context 262144`
+- **Base model:** [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  (Mistral AI + NVIDIA) — 95.2B total / 6.7B active parameters, hidden 3,072, 512 routed experts
+  (10 a token, plus 1 shared), 8 sparse-attention layers with a 128-wide indexer, 32 GDP mixer
+  layers, a 30-block Pixtral image encoder, one MTP block, NoPE context up to 1,048,576.
+- **Quant / artifact used:** [WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all),
+  file `NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer` (63.3 GB / 58.1 GiB):
+  MXFP4 routed experts (E8M0 scale + 32 E2M1 codes per block), dense matrices BF16, router
+  biases and norms FP32, BF16 token embedding. At load this fork converts the dense matrices to
+  FP16 in memory and permutes the expert codes into the Volta `mma.m8n8k4` (prepacked) layout;
+  the artifact file is used as published.
+- **License:** engine code Apache-2.0 (as upstream); weights under the
+  [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
+  The vision encoder is enabled in this fork; video is not supported.
+
+```bash
+hf download WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all \
+  NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer --local-dir models
+```
+
+## Build (sm_70)
+
+Tested on Debian 12, gcc-12/g++-12, CMake ≥ 3.28, CUDA 12.9 (`nvcc` 12.9.86). Full upstream
+prerequisites: [docs/build-linux.md](docs/build-linux.md). Media sources (ffmpeg, dav1d, mbedtls)
+are fetched by `scripts/fetch-media-sources.sh`; `meson` is needed for dav1d.
+
+```bash
+scripts/fetch-media-sources.sh
+cmake -S . -B build-sm70 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/usr/bin/gcc-12 -DCMAKE_CXX_COMPILER=/usr/bin/g++-12 \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-12 \
+  -DCMAKE_CUDA_ARCHITECTURES=70 -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=OFF \
+  -DNINFER_BUILD_BENCHMARKS=OFF
+cmake --build build-sm70 --parallel 4
+```
+
+## Launch
+
+Two 32 GB Tesla V100s (sm_70, CUDA 12.9 build). Host RAM holds the pinned token embedding
+(1.5 GiB), the streamed vision blocks (3.05 GiB) and the default 8 GiB context cache — leave
+~16 GiB or more free.
+
+```bash
+./build-sm70/apps/ninfer-serve models/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  --host 0.0.0.0 --port 8095 --model-id nemochonk-nano \
+  --devices 0,1 --tensor-parallel --expert-residency device \
+  --embedding-residency host --kv-dtype fp8 \
+  --vision --vision-residency overlay --max-context 262144
+```
+
+| Flag | Purpose |
+| --- | --- |
+| `--devices 0,1 --tensor-parallel` | both V100s share every layer; routed experts are divided by free VRAM and bandwidth (208 experts on GPU0, 304 on GPU1 on 2× V100) |
+| `--expert-residency device` | all 58.1 GiB of text weights live on the two cards |
+| `--embedding-residency host` | puts the 1.5 GiB BF16 embedding in pinned host RAM, read in place; leaves VRAM for the 256K KV cache |
+| `--kv-dtype fp8` | default for Mistral 5 here: E4M3-row cache — keys, values and index keys as E4M3 codes plus one power-of-two exponent per 128, 656 B/token/layer (vs 1,280 B BF16); MTP layer stays BF16 |
+| `--vision --vision-residency overlay` | enables the Pixtral image encoder; its 30 blocks (3.05 GiB) stay in pinned host RAM and stream through two 104 MiB device slots |
+| `--max-context 262144` | 256K context ceiling; KV ~1.6 GiB, rank 0 has ~100 MiB free after startup |
+| `--host 0.0.0.0 --port 8095 --model-id nemochonk-nano` | OpenAI/Anthropic-compatible server endpoints (`/v1/chat/completions`, `/v1/models`) |
+
+Images use OpenAI-style content parts (`{"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}`).
+Decode uses the automatic 2 MTP drafts (`--spec mtp --draft-tokens N` overrides, `--spec none` disables).
 
 ## Benchmarks
 
@@ -31,9 +87,8 @@ temperature 0, 128 new tokens per request, measured 2026-12-19:
 | 131,538 | 1,171 | 112.33 s | 91.9 | 50.0% |
 
 Decode runs the automatic 2 MTP drafts, so its rate follows each request's draft acceptance.
-The 1.5 GiB token embedding sits in pinned host RAM (`--embedding-residency host`) to leave room
-for the 262,144-token cache. Image request (768×512 PNG, 587-token prompt including 252 image
-tokens): 1.3 s TTFT, 2.9 s total, 95.6 tok/s decode.
+Image request (768×512 PNG, 587-token prompt including 252 image tokens): 1.3 s TTFT, 2.9 s
+total, 95.6 tok/s decode.
 
 For reference, upstream NInfer-all on one Tesla V100 SXM2 32 GB with RAM experts (release
 2026-12-18.12): 1,600 tok/s prefill, 2.6 s TTFT and 57.3 tok/s decode (64.1 with two drafts) on a
