@@ -7,20 +7,28 @@ expert exchange; dense weights stay on rank 0 apart from `wk` for narrow calls, 
 of the verify logits head, and its Q5_0 draft copy on rank 1. The Volta path adds FP16
 tensor-core dense and prepacked MXFP4 expert products, SIMT attention, and a Q5_0 draft head.
 
-Run: `ninfer-serve <model>.ninfer --devices 0,1 --tensor-parallel --expert-residency device --max-context 65536`
+Run: `ninfer-serve <model>.ninfer --devices 0,1 --tensor-parallel --expert-residency device --embedding-residency host --max-context 135168`
 
 ## Benchmarks
 
-NemoChonk-Nano-95B-A7B-Preview MXFP4, temperature 0:
+NemoChonk-Nano-95B-A7B-Preview MXFP4, 2× Tesla V100 32 GB, TP2 (flags above), 2 MTP drafts,
+temperature 0, 128 new tokens per request, measured 2026-12-19:
 
-| Setup | Prompt | Prefill (tok/s) | TTFT | Decode (tok/s) |
-| --- | ---: | ---: | ---: | ---: |
-| **This fork — TP2**, 2× Tesla V100 32 GB, device experts, 2 MTP drafts | 2,573 tok | **2,855** | **0.90 s** | **120.1** (77.6% draft acceptance) |
-| Upstream NInfer-all, 1× Tesla V100 SXM2 32 GB, RAM experts (release 2026-12-18.12) | 4,096 tok | 1,600 | 2.6 s | 57.3 (64.1 with 2 drafts) |
-| Starting point: NInfer-all 2026-12-17.4, 1× Tesla V100, RAM experts | ~3,000 tok | 70.8 | 43.6 s | 38.4 |
+| Context (prompt tokens) | Prefill (tok/s) | TTFT | Decode (tok/s) | Draft acceptance |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,277 | 2,777 | 1.54 s | 114.0 | 53.0% |
+| 8,358 | 2,646 | 3.16 s | 123.0 | 58.6% |
+| 16,894 | 2,463 | 6.86 s | 118.9 | 54.4% |
+| 34,051 | 2,144 | 15.88 s | 100.1 | 43.3% |
+| 67,764 | 1,684 | 40.23 s | 108.7 | 57.1% |
+| 131,538 | 1,205 | 109.15 s | 97.0 | 50.6% |
 
-Fresh prompts measured 2,802–2,858 tok/s prefill (TTFT 0.90–0.92 s); warm decode 119.9–121.4 tok/s
-at 77.6% draft acceptance.
+Decode runs the automatic 2 MTP drafts, so its rate follows each request's draft acceptance.
+KV stays in BF16 on the card at every context; the 1.5 GiB token embedding sits in pinned host
+RAM (`--embedding-residency host`) to leave room for the 131,072-token cache.
+For reference, upstream NInfer-all on one Tesla V100 SXM2 32 GB with RAM experts (release
+2026-12-18.12): 1,600 tok/s prefill, 2.6 s TTFT and 57.3 tok/s decode (64.1 with two drafts) on a
+4,096-token prompt.
 
 ## Credits
 
