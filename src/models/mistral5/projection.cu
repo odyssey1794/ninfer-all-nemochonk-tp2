@@ -156,7 +156,7 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
 
 // Block b: kWarps * WR rows of one matrix.
 template <int N, int WR>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, WR == 2 ? 2 : 1)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
     constexpr int rows = kWarps * WR;
     int tile = blockIdx.x, which = 0;
