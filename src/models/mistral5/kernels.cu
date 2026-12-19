@@ -1,6 +1,7 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_bf16_f16.cuh"
 
@@ -372,62 +373,92 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
     if (!part && i < fp8_row - 645) { row[645 + i] = 0; }
 }
 
-// One share of a token's keys for one (token, head): the piece's largest score, its weight sum
-// and its weighted values (merge_attention combines the pieces). Same arithmetic as
-// attention_kernel, over the keys p = piece, piece + pieces, ...
-template <bool Fp8>
+// A split covers one of `pieces` interleaved stripes for H adjacent heads. Share the
+// widened keys and values across those heads but keep their original FP32 reduction order.
+template <bool Fp8, int H = 1>
 __global__ void attention_split_kernel(Attention a, const void* cache, const int* position,
                                        float* parts, int pieces) {
-    __shared__ float score[index_top];
+    // H > 1 only for 64 stripes (at most 32 keys each).
+    __shared__ float score[H][H == 1 ? index_top / 2 : index_top / 64];
     const auto* base = static_cast<const unsigned char*>(cache);
-    const int row = blockIdx.x, t = row / 16, head = row % 16, tid = threadIdx.x, lane = tid & 31;
+    const int row = blockIdx.x * H, t = row / 16, head = row % 16, tid = threadIdx.x, lane = tid & 31;
     const int end = *position + t + 1, count = min(end, index_top), piece = blockIdx.y;
-    const int* top = a.top + t * index_top;
-    float q[8];
-    for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
-    float high = -FLT_MAX;
-    for (int p = piece + pieces * (tid / 32); p < count; p += 8 * pieces) {
-        const int at = end > index_top ? top[p] : p;
-        float dot    = 0;
-        for (int j = 0; j < 8; ++j) { dot += q[j] * cached<Fp8>(cache, at, j * 32 + lane); }
-        const float z = warp_sum(dot) * (1.f / 16.f);
-        if (!lane) { score[p] = z; }
-        high = fmaxf(high, z);
+    const int* top = end > index_top ? a.top + t * index_top : nullptr;
+    float q[H][8], high[H], sum[H]{}, out[H]{};
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        high[h] = -FLT_MAX;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { q[h][j] = get(a.q, (row + h) * 256 + j * 32 + lane); }
     }
-    high = reduce<true>(high);
-    float sum = 0;
-    for (int p = piece + pieces * tid; p < count; p += pieces * 256) {
-        const float w = expf(score[p] - high);
-        score[p]     = w;
-        sum += w;
+    for (int i = tid / 32; piece + pieces * i < count; i += 8) {
+        const int p = piece + pieces * i, pos = top ? top[p] : p;
+        float dot[H]{};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float k = cached<Fp8>(cache, pos, j * 32 + lane);
+#pragma unroll
+            for (int h = 0; h < H; ++h) { dot[h] += q[h][j] * k; }
+        }
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float z = warp_sum(dot[h]) * (1.f / 16.f);
+            if (!lane) { score[h][i] = z; }
+            high[h] = fmaxf(high[h], z);
+        }
     }
-    sum = reduce(sum);
-    float out = 0;
-    for (int p = piece; p < count; p += pieces) {
-        const int pos = end > index_top ? top[p] : p;
+#pragma unroll
+    for (int h = 0; h < H; ++h) { high[h] = reduce<true>(high[h]); }
+    for (int i = tid; piece + pieces * i < count; i += 256) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float w = expf(score[h][i] - high[h]);
+            score[h][i] = w;
+            sum[h] += w;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) { sum[h] = reduce(sum[h]); }
+    for (int i = 0; piece + pieces * i < count; ++i) {
+        const int p = piece + pieces * i, pos = top ? top[p] : p;
         float v;
         if constexpr (Fp8) {
             const auto* r = base + std::int64_t(pos) * fp8_row;
-            const unsigned e = r[642 + (tid >> 7)];
-            if (fp8_plain(e)) {
-                v = fp8_bits(r[256 + tid]) * fp8_scale120(e);
-            } else {
-                v = fp8_times(r[256 + tid], fp8_scale(e));
-            }
+            const unsigned e = r[642 + (tid >> 7)], c = r[256 + tid];
+            v = fp8_plain(e) ? fp8_bits(c) * fp8_scale120(e) : fp8_times(c, fp8_scale(e));
         } else {
             v = get(cache, pos * cache_width + 256 + tid);
         }
-        out += score[p] * v;
+#pragma unroll
+        for (int h = 0; h < H; ++h) { out[h] += score[h][i] * v; }
     }
-    float* part = parts + (std::int64_t(t) * pieces + piece) * 16 * 258 + head * 258;
-    part[tid] = out;
-    if (tid == 0) { part[256] = high, part[257] = sum; }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        float* part = parts + ((std::int64_t(t) * pieces + piece) * 16 + head + h) * 258;
+        part[tid] = out[h];
+        if (tid == 0) { part[256] = high[h], part[257] = sum[h]; }
+    }
+}
+
+// Reuse the index scores after selection. Only K and V are needed, not the 128 index
+// columns. Each row costs exactly 256 score words. Do not read past a sequence's live end
+// when the batch limit comes from another sequence or a captured graph.
+constexpr int kv_columns = 512;
+__global__ void stage_kv_kernel(const unsigned char* cache, B* kv, const int* position, int n) {
+    const int row = blockIdx.x * 4 + threadIdx.x / 64;
+    if (row >= *position + n) { return; }
+    const int d = (threadIdx.x % 64) * 8;
+    const auto* src = cache + std::int64_t(row) * fp8_row;
+    float v[8];
+    widen8<true>(src + d, src[640 + d / 128], v);
+    *reinterpret_cast<uint4*>(kv + std::int64_t(row) * kv_columns + d) =
+        make_uint4(pack(v[0], v[1]), pack(v[2], v[3]), pack(v[4], v[5]), pack(v[6], v[7]));
 }
 
 // Block (token, head group): four heads of one token, sharing every cache row they read (one
 // 16-byte load a lane covers a row's 256 values; the four heads' dots and weighted sums use it).
 // Blocks: n * 4.
-template <bool Fp8>
+template <bool Fp8, int Pitch = cache_width>
 __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void* cache,
                                                        const int* position) {
     // Half precision keeps the four heads' score rows in 16 KiB, the two-head kernel's footprint.
@@ -435,7 +466,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     const int bx = blockIdx.x, t = bx / 4, group = bx % 4, tid = threadIdx.x, lane = tid & 31;
     const int row = t * 16 + 4 * group;
     const int end = *position + t + 1, count = min(end, index_top);
-    const int* top = a.top + t * index_top;
+    const int* top = end > index_top ? a.top + t * index_top : nullptr;
     // Lane l holds columns 8 l .. 8 l + 7 of the 256: one 16-byte load a row and a key.
     float2 q0[4], q1[4], q2[4], q3[4];
 #pragma unroll
@@ -464,7 +495,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
             }
         } else {
             const uint4 kb = *reinterpret_cast<const uint4*>(
-                cache + std::int64_t(at) * cache_width + 8 * lane);
+                static_cast<const B*>(cache) + std::int64_t(at) * Pitch + 8 * lane);
             const float2 k0 = pair_of(kb.x), k1 = pair_of(kb.y), k2 = pair_of(kb.z),
                          k3 = pair_of(kb.w);
 #pragma unroll
@@ -516,7 +547,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
             if (fp8_plain(e)) { return fp8_bits(r[256 + tid]) * fp8_scale120(e); }
             return fp8_times(r[256 + tid], fp8_scale(e));
         } else {
-            return get(cache, pos * cache_width + 256 + tid);
+            return get(cache, pos * Pitch + 256 + tid);
         }
     };
     // Four keys at a time: the loads issue together instead of one up the other's latency, and a
@@ -850,13 +881,28 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
         int pieces = 1;
         while (pieces < 64 && n * 16 * pieces < 2048) { pieces *= 2; }
         if (pieces == 1) {
-            if (a.fp8_kv) {
+            // The next selector cannot reuse scores until attention finishes on this stream.
+            // index_stride(limit) >= limit, so 256 score rows cover every packed K/V row.
+            static_assert(kv_columns * sizeof(B) == 256 * sizeof(unsigned));
+            if (a.fp8_kv && rows >= 256 && a.scores &&
+                reinterpret_cast<std::uintptr_t>(a.scores) % alignof(uint4) == 0 &&
+                ops::current_device_volta()) {
+                auto* kv = reinterpret_cast<B*>(a.scores);
+                stage_kv_kernel<<<(limit + 3) / 4, 256, 0, stream>>>(
+                    static_cast<const unsigned char*>(cache), kv, position, n);
+                attention_kernel<false, kv_columns><<<n * 4, 256, 0, stream>>>(a, kv, position);
+            } else if (a.fp8_kv) {
                 attention_kernel<true><<<n * 4, 256, 0, stream>>>(a, cache, position);
             } else {
                 attention_kernel<false><<<n * 4, 256, 0, stream>>>(a, cache, position);
             }
         } else {
-            if (a.fp8_kv) {
+            if (a.fp8_kv && pieces == 64 && limit >= 128 && ops::current_device_volta()) {
+                constexpr int heads_per_block = 4;
+                attention_split_kernel<true, heads_per_block>
+                    <<<dim3(n * (16 / heads_per_block), pieces), 256, 0, stream>>>(
+                        a, cache, position, parts, pieces);
+            } else if (a.fp8_kv) {
                 attention_split_kernel<true>
                     <<<dim3(n * 16, pieces), 256, 0, stream>>>(a, cache, position, parts, pieces);
             } else {

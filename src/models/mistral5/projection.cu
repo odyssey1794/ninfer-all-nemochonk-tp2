@@ -3,6 +3,7 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
 
 #include <algorithm>
@@ -165,7 +166,10 @@ __global__ void __launch_bounds__(256, WR == 2 ? 2 : 1)
     }
     const Projection& part = parts.at[which];
     const int first        = tile * rows + (threadIdx.x >> 5) * WR;
-    if (part.weights.coded) {
+    if constexpr (N == 3) {
+        // Two MTP drafts and the current token. Only all-F16 lists take this specialization.
+        project_rows<3, WR, false, true>(part, first, x, cols, 3);
+    } else if (part.weights.coded) {
         project_rows<N, WR, true>(part, first, x, cols, n);
     } else if (part.weights.f16) {
         project_rows<N, WR, false, true>(part, first, x, cols, n);
@@ -182,10 +186,11 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     }
     Parts parts;
     parts.count = count;
-    bool coded  = false;
+    bool coded = false, all_f16 = true;
     for (int i = 0; i < count; ++i) {
         parts.at[i] = list[i];
         coded |= list[i].weights.coded;
+        all_f16 &= list[i].weights.f16;
     }
     // A launch of fewer blocks than the card holds in a few waves leaves its rows' bandwidth on
     // the table: smaller blocks (fewer rows a warp) split the same rows over more of them.
@@ -210,6 +215,8 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
         launch.template operator()<1>();
     } else if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
         launch.template operator()<2>();
+    } else if (n == 3 && all_f16 && !coded && ops::current_device_volta()) {
+        launch.template operator()<3>();
     } else if (n <= 4) {
         launch.template operator()<4>();
     } else {
