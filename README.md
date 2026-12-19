@@ -75,64 +75,38 @@ Decode uses the automatic 2 MTP drafts (`--spec mtp --draft-tokens N` overrides,
 
 ## Benchmarks
 
-### Volta TP2 kernel comparison
+For wide FP8 prefill, Volta widens K/V once into the index workspace after selection. The
+next pass packs the 128-value index keys into the score workspace after reserving 64 score
+rows, so the Volta SIMT indexer reuses BF16 key pairs across tokens instead of widening each
+FP8 key again, and uses two-row warp tiles for wide narrow FP16 projections. For 64-way split
+decode, four heads share cache loads; three-token MTP verification uses a specialized
+projection when every matrix is FP16. These paths retain the FP8 cache, 262K context, vision
+overlay and projection precision.
 
-For wide FP8 prefill, Volta widens K/V once into the index workspace after selection. For
-64-way split decode, four heads share cache loads. Three-token MTP verification uses a
-specialized projection when every matrix is FP16. These paths retain the FP8 cache and
-use no additional persistent GPU buffers.
+Except where noted, measurements use one 32 GB V100 PCIe and one 32 GB V100 SXM2 on a PCIe
+adapter (150/175 W), 262,144 context, FP8 KV, vision overlay, automatic 2 MTP drafts,
+temperature 0, seed 12. The 9-prompt suite uses prompts of 3,917–32,789 tokens (192 generated
+tokens each); the context sweep uses 128 new tokens per request. Rates are totals over
+server-reported phase times; decode excludes each first token. Draft acceptance can vary even
+between runs of the same build.
 
-The following pass packs the 128-value index keys into the score workspace after reserving
-64 score rows, so the Volta SIMT indexer reuses BF16 key pairs across tokens instead of
-widening each FP8 key again. Wide narrow FP16 projection lists use two-row warp tiles for
-higher occupancy. The FP8 cache, 262K context, vision overlay and projection
-precision are unchanged.
+| Build / workload | Prompt tokens | Prefill (tok/s) | TTFT | Decode (tok/s) | Cache-hit decode (tok/s) | Draft acceptance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before optimization — context sweep | 4,143 | 2,119 | 1.96 s | 116.2 | — | 57.4% |
+| Before optimization — context sweep | 8,114 | 2,315 | 3.51 s | 109.6 | — | 50.0% |
+| Before optimization — context sweep | 16,356 | 2,187 | 7.48 s | 108.7 | — | 50.0% |
+| Before optimization — context sweep | 33,018 | 1,952 | 16.91 s | 99.1 | — | 46.2% |
+| Before optimization — context sweep | 65,684 | 1,592 | 41.25 s | 94.6 | — | 45.5% |
+| Before optimization — context sweep | 131,538 | 1,171 | 112.33 s | 91.9 | — | 50.0% |
+| Before optimization — image 768×512 PNG | 587 (252 image) | — | 1.3 s | 95.6 | — | — |
+| Before optimization — 9-prompt suite | 3,917–32,789 | 2,196.2 | — | 105.2 | 105.3 | 769/1406 (54.7%) |
+| First pass — 9-prompt suite | 3,917–32,789 | 2,411.9 (+9.8%) | — | 113.7 (+8.1%) | 114.8 (+9.1%) | 769/1407 (54.7%) |
+| Current (second pass) — 9-prompt suite | 3,917–32,789 | 2,609.2 (+8.2%) | — | 115.1 (+1.2%) | 116.1 (+1.1%) | 769/1407 (54.7%) |
+| Upstream reference — 1× V100 SXM2, RAM experts | 4,096 | 1,600 | 2.6 s | 57.3 (64.1 with 2 drafts) | — | — |
 
-End-to-end comparison on one 32 GB V100 PCIe and one 32 GB V100 SXM2 on a PCIe adapter
-(150/175 W), 262,144 context, vision overlay, automatic MTP, temperature 0, seed 12.
-Nine uncached prompts (3,917–32,789 tokens, two types of railway prose) and three cache-hit
-replays generated 192 tokens each. Rates are totals over server-reported phase times;
-decode excludes each first token. The same messages and finish reasons were returned on
-both builds. Draft acceptance can vary even between runs of the same build.
-
-| Phase | Previous (tok/s) | First pass (tok/s) | Change |
-| --- | ---: | ---: | ---: |
-| Uncached prefill | 2,196.2 | 2,411.9 | +9.8% |
-| Decode after uncached prefill | 105.2 | 113.7 | +8.1% |
-| Decode on cache hits | 105.3 | 114.8 | +9.1% |
-
-Second pass (same hardware, flags and 15-request suite):
-
-| Phase | First pass (tok/s) | Current (tok/s) | Change |
-| --- | ---: | ---: | ---: |
-| Uncached prefill | 2,411.9 | 2,609.2 | +8.2% |
-| Decode after uncached prefill | 113.7 | 115.1 | +1.2% |
-| Decode on cache hits | 114.8 | 116.1 | +1.1% |
-
-The current build matched all 15 message and finish-reason hashes and the same 769/1407
-aggregate draft acceptance.
-
-### Earlier context sweep (before these kernel changes)
-
-NemoChonk-Nano-95B-A7B-Preview MXFP4, 2× Tesla V100 PCIe 32 GB, TP2 (flags above), 2 MTP drafts,
-temperature 0, 128 new tokens per request, measured 2026-12-19:
-
-| Context (prompt tokens) | Prefill (tok/s) | TTFT | Decode (tok/s) | Draft acceptance |
-| ---: | ---: | ---: | ---: | ---: |
-| 4,143 | 2,119 | 1.96 s | 116.2 | 57.4% |
-| 8,114 | 2,315 | 3.51 s | 109.6 | 50.0% |
-| 16,356 | 2,187 | 7.48 s | 108.7 | 50.0% |
-| 33,018 | 1,952 | 16.91 s | 99.1 | 46.2% |
-| 65,684 | 1,592 | 41.25 s | 94.6 | 45.5% |
-| 131,538 | 1,171 | 112.33 s | 91.9 | 50.0% |
-
-Decode runs the automatic 2 MTP drafts, so its rate follows each request's draft acceptance.
-Image request (768×512 PNG, 587-token prompt including 252 image tokens): 1.3 s TTFT, 2.9 s
-total, 95.6 tok/s decode.
-
-For reference, upstream NInfer-all on one Tesla V100 SXM2 32 GB with RAM experts (release
-2026-12-18.12): 1,600 tok/s prefill, 2.6 s TTFT and 57.3 tok/s decode (64.1 with two drafts) on a
-4,096-token prompt.
+Percentages in the 9-prompt rows are relative to the previous row. The current build matched
+all 15 message and finish-reason hashes, including vision probes. Image total was 2.9 s;
+the upstream reference is release 2026-12-18.12.
 
 ## Credits
 
