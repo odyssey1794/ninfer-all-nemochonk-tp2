@@ -82,6 +82,12 @@ For wide FP8 prefill, Volta widens K/V once into the index workspace after selec
 specialized projection when every matrix is FP16. These paths retain the FP8 cache and
 use no additional persistent GPU buffers.
 
+The following pass packs the 128-value index keys into the score workspace after reserving
+64 score rows, so the Volta SIMT indexer reuses BF16 key pairs across tokens instead of
+widening each FP8 key again. Wide narrow FP16 projection lists use two-row warp tiles for
+higher occupancy. The FP8 cache, 262K context, vision overlay and projection
+precision are unchanged.
+
 End-to-end comparison on one 32 GB V100 PCIe and one 32 GB V100 SXM2 on a PCIe adapter
 (150/175 W), 262,144 context, vision overlay, automatic MTP, temperature 0, seed 12.
 Nine uncached prompts (3,917–32,789 tokens, two types of railway prose) and three cache-hit
@@ -89,11 +95,22 @@ replays generated 192 tokens each. Rates are totals over server-reported phase t
 decode excludes each first token. The same messages and finish reasons were returned on
 both builds. Draft acceptance can vary even between runs of the same build.
 
-| Phase | Previous (tok/s) | Optimized (tok/s) | Change |
+| Phase | Previous (tok/s) | First pass (tok/s) | Change |
 | --- | ---: | ---: | ---: |
 | Uncached prefill | 2,196.2 | 2,411.9 | +9.8% |
 | Decode after uncached prefill | 105.2 | 113.7 | +8.1% |
 | Decode on cache hits | 105.3 | 114.8 | +9.1% |
+
+Second pass (same hardware, flags and 15-request suite):
+
+| Phase | First pass (tok/s) | Current (tok/s) | Change |
+| --- | ---: | ---: | ---: |
+| Uncached prefill | 2,411.9 | 2,609.2 | +8.2% |
+| Decode after uncached prefill | 113.7 | 115.1 | +1.2% |
+| Decode on cache hits | 114.8 | 116.1 | +1.1% |
+
+The current build matched all 15 message and finish-reason hashes and the same 769/1407
+aggregate draft acceptance.
 
 ### Earlier context sweep (before these kernel changes)
 

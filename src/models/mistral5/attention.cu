@@ -221,6 +221,82 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
     }
 }
 
+// In the Volta SIMT path, tile queries over index keys that have already been
+// widened. Keep the original four-term FMAs and XOR tree; changing their order
+// can change the top set. Each lane packs a pair of partials 16 columns apart.
+constexpr int index_words = 64;
+
+__global__ void pack_index_kernel(const unsigned char* cache, uint4* keys,
+                                  const int* position, int n) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= *position + n) { return; }
+    const int lane = threadIdx.x & 31;
+    const auto* r = cache + std::int64_t(row) * fp8_row;
+    const float scale = fp8_scale(r[644]);
+    unsigned pairs[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float key = fp8_times(r[512 + i * 32 + lane], scale);
+        const float other = __shfl_xor_sync(0xffffffff, key, 16);
+        pairs[i] = pack(key, other);
+    }
+    if (lane < 16) {
+        keys[row * 16 + lane] = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    }
+}
+
+template <int Tokens>
+__global__ void packed_index_kernel(Attention a, const uint4* keys, const int* position,
+                                    int first, int m, int stride) {
+    const int lane = threadIdx.x % 16;
+    const int row = blockIdx.y * Tokens;
+    const int t = first + row;
+    const int end = *position + t + 1;
+    const int last = end + min(Tokens, m - row) - 1;
+    if (last <= index_top) { return; }
+    float2 q[Tokens][4][4];
+    float w[Tokens][4];
+#pragma unroll
+    for (int j = 0; j < Tokens; ++j) {
+        const int i = first + min(row + j, m - 1);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            w[j][h] = get(a.idx_weight, 4 * i + h);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int at = (4 * i + h) * 128 + 32 * k + lane;
+                q[j][h][k] = {get(a.idx_q, at), get(a.idx_q, at + 16)};
+            }
+        }
+    }
+    for (int p = blockIdx.x * (blockDim.x / 16) + threadIdx.x / 16; p < last;
+         p += gridDim.x * (blockDim.x / 16)) {
+        const uint4 u = keys[16 * p + lane];
+        const float2 key[4] = {pair_of(u.x), pair_of(u.y), pair_of(u.z), pair_of(u.w)};
+        const unsigned mask = 0xffffu << (threadIdx.x & 16);
+#pragma unroll
+        for (int j = 0; j < Tokens; ++j) {
+            float score = 0;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float lo = 0, hi = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    lo = fmaf(q[j][h][i].x, key[i].x, lo);
+                    hi = fmaf(q[j][h][i].y, key[i].y, hi);
+                }
+                float z = lo + hi;
+#pragma unroll
+                for (int i = 8; i; i >>= 1) { z += __shfl_xor_sync(mask, z, i, 16); }
+                score += fmaxf(0.f, z) * w[j][h];
+            }
+            if (!lane && row + j < m && p < end + j) {
+                a.scores[std::int64_t(row + j) * stride + p] = sortable(score);
+            }
+        }
+    }
+}
+
 // ---- Selection ----------------------------------------------------------------------------------
 // One block a token. A sample of the scores gives a bound that a little more than 2048 of them
 // reach; one pass over the row keeps those, in order, in shared memory, skipping every 32 keys whose
@@ -672,6 +748,21 @@ void select_positions(Attention a, const void* cache, const int* position, int l
     const int stride = index_stride(limit);
     const bool tiles = tensor_cores();
     const int sms    = int(ops::detail::current_device_multiprocessors(80));
+    // One index key takes 64 words. Reserve that many score rows beyond
+    // the active batch, then recycle the entire workspace for attention.
+    const int packed_rows = rows - index_words;
+    const auto* packed_at = a.scores + std::int64_t(packed_rows) * stride;
+    const bool packed = n >= 32 && packed_rows >= 32 && a.fp8_kv &&
+                        ops::current_device_volta() &&
+                        (reinterpret_cast<std::uintptr_t>(packed_at) & 15) == 0;
+    uint4* packed_keys = nullptr;
+    if (packed) {
+        rows = packed_rows;
+        packed_keys = reinterpret_cast<uint4*>(
+            const_cast<unsigned*>(packed_at));
+        pack_index_kernel<<<(limit + 7) / 8, 256, 0, stream>>>(
+            static_cast<const unsigned char*>(cache), packed_keys, position, n);
+    }
     for (int first = 0; first < n; first += rows) {
         const int m = std::min(n - first, rows);
         if (tiles) {
@@ -679,6 +770,12 @@ void select_positions(Attention a, const void* cache, const int* position, int l
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
             const auto kernel = a.fp8_kv ? index_tc_kernel<true> : index_tc_kernel<false>;
             kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
+        } else if (packed) {
+            constexpr int tokens = 2;
+            const int y = (m + tokens - 1) / tokens;
+            const int x = std::clamp((16 * sms + y - 1) / y, 1, (limit + 7) / 8);
+            packed_index_kernel<tokens><<<dim3(x, y), 128, 0, stream>>>(
+                a, packed_keys, position, first, m, stride);
         } else {
             const auto kernel = a.fp8_kv ? index_kernel<true> : index_kernel<false>;
             kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,

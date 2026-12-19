@@ -201,11 +201,11 @@ void project(const Projection* list, int count, const B* x, int cols, int n, cud
     };
     const int tiles32 = blocks_with(kWarps * 4), tiles16 = blocks_with(kWarps * 2),
               tiles8  = blocks_with(kWarps);
-    const int narrow = tiles32 >= 160 ? 4 : tiles16 >= 160 ? 2 : 1;
+    const int narrow = tiles32 >= 160 ? 2 : tiles16 >= 160 ? 2 : 1;
     const auto launch = [&]<int N>() {
-        if (narrow == 4) {
+        if (narrow == 4 && N != 3) {
             project_kernel<N, 4><<<tiles32, 256, 0, stream>>>(parts, x, cols, n);
-        } else if (narrow == 2) {
+        } else if (narrow >= 2) {
             project_kernel<N, 2><<<tiles16, 256, 0, stream>>>(parts, x, cols, n);
         } else {
             project_kernel<N, 1><<<tiles8, 256, 0, stream>>>(parts, x, cols, n);
